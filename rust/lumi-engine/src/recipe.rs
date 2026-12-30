@@ -38,6 +38,19 @@ pub struct LumiRecipe {
     /// Matrix auto-exposure metering to anchor midtones cleanly (default ON, matching spektrafilm)
     #[serde(default = "default_auto_exposure")]
     pub auto_exposure: bool,
+    /// White balance mode: "auto" (AWB), "daylight" (5500K), "cloudy" (6500K), "tungsten" (3200K)
+    #[serde(default = "default_wb_mode")]
+    pub wb_mode: String,
+    /// Optional center crop zoom ratio (>= 1.0) for non-RAW / fallback captures
+    #[serde(default = "default_zoom_one")]
+    pub crop_zoom: f32,
+}
+
+fn default_wb_mode() -> String {
+    "auto".to_string()
+}
+fn default_zoom_one() -> f32 {
+    1.0
 }
 
 fn default_film() -> String {
@@ -71,6 +84,8 @@ impl Default for LumiRecipe {
             grain_strength: default_grain(),
             scan_negative: false,
             auto_exposure: default_auto_exposure(),
+            wb_mode: default_wb_mode(),
+            crop_zoom: default_zoom_one(),
         }
     }
 }
@@ -230,22 +245,36 @@ pub fn curated_presets() -> Vec<FilmPreset> {
 /// Apply smooth scene-referred linear sRGB pre-film adjustments (white balance bias,
 /// highlight protection shoulder, and portrait skin tone warmth/luminance) BEFORE
 /// spectral film exposure so everything behaves organically through the film emulsion.
-pub fn apply_pre_film_adjustments(img: &mut ImageBuf, recipe: &LumiRecipe) {
+pub fn apply_pre_film_adjustments(img: &mut ImageBuf, recipe: &LumiRecipe, raw_wb_already_locked: bool) {
     let wb_temp = recipe.wb_temp.clamp(-1.0, 1.0);
     let wb_tint = recipe.wb_tint.clamp(-1.0, 1.0);
     let highlights = recipe.highlights.clamp(-1.0, 1.0);
     let skin = recipe.skin_tone.clamp(-1.0, 1.0);
 
-    let need_wb = wb_temp.abs() > 1e-4 || wb_tint.abs() > 1e-4;
+    // If an external DNG / JPEG was decoded with AWB (not our native DNG Kelvin lock),
+    // apply an authentic optical color-temperature filter shift for locked WB presets!
+    let preset_temp_bias = if raw_wb_already_locked {
+        0.0f32
+    } else {
+        match recipe.wb_mode.as_str() {
+            "daylight" => 0.18,  // Retain warm golden indoor/sunset tone like 5500K daylight film
+            "cloudy" => 0.36,    // Cozy warm 6500K balance
+            "tungsten" => -0.58, // Cool 3200K tungsten film look (pairs with Vision3 500T)
+            _ => 0.0,
+        }
+    };
+    let eff_temp = (wb_temp + preset_temp_bias).clamp(-1.5, 1.5);
+
+    let need_wb = eff_temp.abs() > 1e-4 || wb_tint.abs() > 1e-4;
     let need_hi = highlights.abs() > 1e-4;
     let need_skin = skin.abs() > 1e-4;
     if !need_wb && !need_hi && !need_skin {
         return;
     }
 
-    let r_wb = 2.0_f32.powf(wb_temp * 0.22 + wb_tint * 0.08);
+    let r_wb = 2.0_f32.powf(eff_temp * 0.24 + wb_tint * 0.08);
     let g_wb = 2.0_f32.powf(-wb_tint * 0.14);
-    let b_wb = 2.0_f32.powf(-wb_temp * 0.24 + wb_tint * 0.08);
+    let b_wb = 2.0_f32.powf(-eff_temp * 0.26 + wb_tint * 0.08);
     let wb_lum = 0.2126 * r_wb + 0.7152 * g_wb + 0.0722 * b_wb;
     let wb_scale = [r_wb / wb_lum, g_wb / wb_lum, b_wb / wb_lum];
 

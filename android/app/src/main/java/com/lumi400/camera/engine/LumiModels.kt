@@ -14,8 +14,27 @@ data class LumiRecipe(
     val halationStrength: Float = 0.75f,
     val grainStrength: Float = 0.65f,
     val scanNegative: Boolean = false,
-    val autoExposure: Boolean = true
+    val autoExposure: Boolean = true,
+    val wbMode: String = "auto",
+    val cropZoom: Float = 1.0f
 )
+
+enum class WbPreset(val code: String, val shortLabel: String, val fullLabel: String) {
+    AUTO("auto", "AWB", "自动"),
+    DAYLIGHT("daylight", "5500K", "日光"),
+    CLOUDY("cloudy", "6500K", "阴天"),
+    TUNGSTEN("tungsten", "3200K", "钨丝");
+
+    fun next(): WbPreset {
+        val all = entries
+        return all[(ordinal + 1) % all.size]
+    }
+
+    companion object {
+        fun fromCode(code: String): WbPreset =
+            entries.firstOrNull { it.code == code } ?: AUTO
+    }
+}
 
 @Serializable
 data class FilmPreset(
@@ -53,7 +72,8 @@ data class RawCaptureMeta(
     val neutralPoint: List<Float> = listOf(0.5f, 1.0f, 0.5f),
     val rotationDeg: Int = 90,
     val baselineExposureScale: Float = 1.0f,
-    val postRawSensitivityBoost: Float = 100.0f
+    val postRawSensitivityBoost: Float = 100.0f,
+    val digitalZoom: Float = 1.0f
 )
 
 @Serializable
@@ -78,6 +98,7 @@ data class CameraLensInfo(
     val openCameraId: String,
     val physicalCameraId: String? = null,
     val label: String,
+    val baseZoomRatio: Float = 1.0f,
     val focalLengthMm: Float,
     val equivalent35mm: Int,
     val supportsRaw: Boolean,

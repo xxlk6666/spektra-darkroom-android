@@ -91,6 +91,7 @@ object FindX8CameraProber {
                     openCameraId = openId,
                     physicalCameraId = physicalId,
                     label = formatLensLabel(equiv35),
+                    baseZoomRatio = baseZoomForEquiv(equiv35),
                     focalLengthMm = focal,
                     equivalent35mm = equiv35,
                     supportsRaw = supportsRaw && bestRaw != null,
@@ -197,6 +198,17 @@ object FindX8CameraProber {
             equiv35mm in 56..95 -> "3x"
             equiv35mm in 96..165 -> "6x"
             else -> "${(equiv35mm / 24.0f).roundToInt()}x"
+        }
+    }
+
+    private fun baseZoomForEquiv(equiv35mm: Int): Float {
+        return when {
+            equiv35mm <= 18 -> 0.6f
+            equiv35mm in 19..30 -> 1.0f
+            equiv35mm in 31..55 -> 2.0f
+            equiv35mm in 56..95 -> 3.0f
+            equiv35mm in 96..165 -> 6.0f
+            else -> (equiv35mm / 24.0f).coerceIn(0.5f, 10.0f)
         }
     }
 }

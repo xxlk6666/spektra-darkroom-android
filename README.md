@@ -10,7 +10,7 @@
 
 ## 下载安装（Releases）
 
-前往本仓库 **[Releases](https://github.com/xxlk6666/spektra-darkroom-android/releases)** 下载最新版 `Lumi400-FindX8-v2-arm64.apk` 直接安装（要求 Android 10+ / `arm64-v8a`）。
+前往本仓库 **[Releases](https://github.com/xxlk6666/spektra-darkroom-android/releases)** 下载最新版 `Lumi400-FindX8-v3-arm64.apk` 直接安装（要求 Android 10+ / `arm64-v8a`）。
 
 ---
 
@@ -22,8 +22,10 @@
 - **OPPO 原生大师模式伴侣工作流（推荐画质上限）**
   - 一键拉起 OPPO 原生相机大师模式拍无风格化 `RAW / RAW MAX`（`.dng`），切回本 App 或在观片台点 **「同步 DNG」** 自动抓取新拍底片、自动按 EXIF 方向转正、矩阵测光并按当前胶卷配方显影。
   - 支持在系统相册或文件管理器中直接 **「分享 → Lumi 400」** 一秒进入暗房。
-- **内置 Camera2 纯线性 RAW 相机**
+- **内置 Camera2 纯线性 RAW 相机（含连续数字变焦与真胶片白平衡锁定）**
   - 直接采集未经过手机 HDR 压制与机内锐化的 16-bit 拜耳 `RAW_SENSOR`，读取并应用 `LensShadingMap`（镜头暗角与边缘色偏校正）、`CONTROL_POST_RAW_SENSITIVITY_BOOST` 后置数字增益、Malvar-He-Cutler 5×5 去马赛克、防高光洋红溢出双光源 DNG 色彩矩阵，以及边缘保持 YCbCr 色度降噪。
+  - 支持 **双指捏合连续变焦（0.6x ～ 10x）+ `0.6x / 1x / 2x / 3x / 6x` 快捷焦段**，自动切换对应物理镜头并在纯线性 RAW 域做 1:1 中心无损裁切（同时 `.dng` 原底保留完整画幅）。
+  - 支持 **`AWB / 5500K 日光（胶片本色）/ 6500K 阴天 / 3200K 钨丝灯（夜景电影）`** 白平衡锁定，按传感器双光源 DNG 矩阵物理计算目标色温白点，并与单拨盘冷暖/色调微调无缝叠加。
   - OpenGL ES 3.0 60fps 实时取景器，使用 `spektrafilm-rs` 实时烘焙的 3D LUT 实现所见即所得。
 - **机械单拨盘与暗房观片台（Light Table）**
   - 底部单拨盘支持带震动刻度反馈调节：**曝光 EV / 色温 WB / 色调 Tint / 高光 / 肤色 / 光晕 / 颗粒**（双击归零）。

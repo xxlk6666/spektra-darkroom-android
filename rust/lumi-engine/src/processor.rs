@@ -33,6 +33,7 @@ struct CachedPipeline {
 struct CachedLinear {
     cache_key: String,
     image: ImageBuf,
+    used_native_wb_lock: bool,
 }
 
 struct EngineContext {
@@ -224,7 +225,9 @@ pub fn generate_preview_lut(recipe: &LumiRecipe, size: u32) -> Result<Vec<u8>, S
     }
 
     let mut lut_img = ImageBuf::from_data((s * s) as u32, s as u32, data);
-    apply_pre_film_adjustments(&mut lut_img, recipe);
+    // Live Camera2 viewfinder already locks hardware AWB mode (Daylight/Cloudy/Tungsten),
+    // so only apply the fine dial WB/Tint offset in the 3D LUT (no double WB shift!).
+    apply_pre_film_adjustments(&mut lut_img, recipe, true);
 
     // Run on CPU for tiny 4913-pixel grid (avoids Vulkan dispatch overhead for small cubes!)
     let cpu = spektrafilm_gpu::cpu_backend::CpuBackend;
@@ -252,10 +255,12 @@ pub fn develop_raw_capture(
     out_thumb_path: &Path,
     out_neg_thumb_path: &Path,
 ) -> Result<(u32, u32), String> {
-    let linear_full = develop_camera2_raw(raw_bytes, meta, false)?;
+    let has_cm = meta.color_matrix1.len() >= 9;
+    let linear_full = develop_camera2_raw(raw_bytes, meta, &recipe.wb_mode, false)?;
     develop_linear_and_save_bundle(
         linear_full,
         recipe,
+        has_cm,
         out_jpeg_path,
         out_thumb_path,
         out_neg_thumb_path,
@@ -271,10 +276,17 @@ pub fn develop_file_to_bundle(
     out_thumb_path: &Path,
     out_neg_thumb_path: &Path,
 ) -> Result<(u32, u32), String> {
-    let linear_full = load_file_to_linear_srgb(input_path, meta_path, false)?;
+    let (linear_full, used_native_wb) = load_file_to_linear_srgb(
+        input_path,
+        meta_path,
+        &recipe.wb_mode,
+        recipe.crop_zoom,
+        false,
+    )?;
     develop_linear_and_save_bundle(
         linear_full,
         recipe,
+        used_native_wb,
         out_jpeg_path,
         out_thumb_path,
         out_neg_thumb_path,
@@ -284,6 +296,7 @@ pub fn develop_file_to_bundle(
 fn develop_linear_and_save_bundle(
     linear_full: ImageBuf,
     recipe: &LumiRecipe,
+    used_native_wb: bool,
     out_jpeg_path: &Path,
     out_thumb_path: &Path,
     out_neg_thumb_path: &Path,
@@ -292,10 +305,10 @@ fn develop_linear_and_save_bundle(
     let thumb_linear = downscale_if_needed(linear_full.clone(), 512);
 
     let mut adjusted_full = linear_full;
-    apply_pre_film_adjustments(&mut adjusted_full, recipe);
+    apply_pre_film_adjustments(&mut adjusted_full, recipe, used_native_wb);
 
     let mut adjusted_neg = thumb_linear;
-    apply_pre_film_adjustments(&mut adjusted_neg, recipe);
+    apply_pre_film_adjustments(&mut adjusted_neg, recipe, used_native_wb);
 
     let guard = engine_slot().lock().map_err(|_| "engine lock poisoned")?;
     let ctx = guard.as_ref().ok_or("engine not initialized")?;
@@ -333,46 +346,62 @@ pub fn develop_file_preview(
     max_dim: u32,
 ) -> Result<Vec<u8>, String> {
     let cache_key = format!(
-        "{}|{}|{}",
+        "{}|{}|{}|{}|{:.2}",
         input_path.display(),
         meta_path.map(|p| p.display().to_string()).unwrap_or_default(),
-        max_dim
+        max_dim,
+        recipe.wb_mode,
+        recipe.crop_zoom
     );
 
     let guard = engine_slot().lock().map_err(|_| "engine lock poisoned")?;
     let ctx = guard.as_ref().ok_or("engine not initialized")?;
 
     // Check linear cache so tweaking any dial in Darkroom skips DNG decoding completely!
-    let linear_base = {
+    let (linear_base, used_native_wb) = {
         let mut lcache = ctx
             .linear_cache
             .lock()
             .map_err(|_| "linear cache lock poisoned")?;
         if let Some(entry) = lcache.as_ref() {
             if entry.cache_key == cache_key {
-                entry.image.clone()
+                (entry.image.clone(), entry.used_native_wb_lock)
             } else {
-                let loaded = load_file_to_linear_srgb(input_path, meta_path, max_dim <= 1600)?;
+                let (loaded, native_wb) = load_file_to_linear_srgb(
+                    input_path,
+                    meta_path,
+                    &recipe.wb_mode,
+                    recipe.crop_zoom,
+                    max_dim <= 1600,
+                )?;
                 let scaled = downscale_if_needed(loaded, max_dim);
                 *lcache = Some(CachedLinear {
                     cache_key,
                     image: scaled.clone(),
+                    used_native_wb_lock: native_wb,
                 });
-                scaled
+                (scaled, native_wb)
             }
         } else {
-            let loaded = load_file_to_linear_srgb(input_path, meta_path, max_dim <= 1600)?;
+            let (loaded, native_wb) = load_file_to_linear_srgb(
+                input_path,
+                meta_path,
+                &recipe.wb_mode,
+                recipe.crop_zoom,
+                max_dim <= 1600,
+            )?;
             let scaled = downscale_if_needed(loaded, max_dim);
             *lcache = Some(CachedLinear {
                 cache_key,
                 image: scaled.clone(),
+                used_native_wb_lock: native_wb,
             });
-            scaled
+            (scaled, native_wb)
         }
     };
 
     let mut adjusted = linear_base;
-    apply_pre_film_adjustments(&mut adjusted, recipe);
+    apply_pre_film_adjustments(&mut adjusted, recipe, used_native_wb);
 
     let pipeline = build_or_get_pipeline(ctx, recipe, false)?;
     let developed = run_pipeline_safe(ctx, &pipeline, adjusted);
@@ -397,8 +426,14 @@ pub fn develop_file_export(
     output_path: &Path,
     format: &str,
 ) -> Result<(u32, u32), String> {
-    let mut linear = load_file_to_linear_srgb(input_path, meta_path, false)?;
-    apply_pre_film_adjustments(&mut linear, recipe);
+    let (mut linear, used_native_wb) = load_file_to_linear_srgb(
+        input_path,
+        meta_path,
+        &recipe.wb_mode,
+        recipe.crop_zoom,
+        false,
+    )?;
+    apply_pre_film_adjustments(&mut linear, recipe, used_native_wb);
 
     let guard = engine_slot().lock().map_err(|_| "engine lock poisoned")?;
     let ctx = guard.as_ref().ok_or("engine not initialized")?;

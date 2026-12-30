@@ -13,6 +13,9 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -47,6 +50,7 @@ import com.lumi400.camera.ui.components.withValue
 import com.lumi400.camera.ui.theme.LumiColors
 import kotlinx.coroutines.delay
 import java.io.File
+import kotlin.math.abs
 
 @Composable
 fun CameraScreen(
@@ -54,6 +58,8 @@ fun CameraScreen(
     recipe: LumiRecipe,
     lenses: List<CameraLensInfo>,
     selectedLens: CameraLensInfo?,
+    displayZoom: Float,
+    digitalCropFactor: Float,
     telemetry: CameraTelemetry,
     settings: AppSettings,
     latestPhoto: LightTablePhoto?,
@@ -64,7 +70,7 @@ fun CameraScreen(
     lutSize: Int,
     previewBufferSize: Pair<Int, Int>,
     onSurfaceTextureReady: (SurfaceTexture) -> Unit,
-    onSelectLens: (CameraLensInfo) -> Unit,
+    onZoomChange: (Float) -> Unit,
     onRecipeChange: (LumiRecipe) -> Unit,
     onSelectPreset: (FilmPreset) -> Unit,
     onFocusAt: (Float, Float) -> Unit,
@@ -79,6 +85,29 @@ fun CameraScreen(
     var focusReticle by remember { mutableStateOf<Offset?>(null) }
     var showShutterFlash by remember { mutableStateOf(false) }
     var showNegativeReveal by remember { mutableStateOf(false) }
+    var showZoomHud by remember { mutableStateOf(false) }
+
+    val minZoom = remember(lenses) {
+        lenses.minOfOrNull { it.baseZoomRatio }?.coerceAtMost(1.0f) ?: 1.0f
+    }
+    val zoomPresets = remember(lenses) {
+        val list = mutableListOf<Float>()
+        if (lenses.any { it.baseZoomRatio <= 0.75f }) list.add(0.6f)
+        list.add(1.0f)
+        list.add(2.0f)
+        list.add(3.0f)
+        list.add(6.0f)
+        list
+    }
+    val latestDisplayZoom by rememberUpdatedState(displayZoom)
+    val latestMinZoom by rememberUpdatedState(minZoom)
+    val wbPreset = remember(recipe.wbMode) { WbPreset.fromCode(recipe.wbMode) }
+
+    LaunchedEffect(displayZoom) {
+        showZoomHud = true
+        delay(1200)
+        showZoomHud = false
+    }
 
     val cameraDialModes = remember {
         listOf(
@@ -270,6 +299,25 @@ fun CameraScreen(
                 .background(Color.Black)
                 .border(1.dp, LumiColors.Hairline, RoundedCornerShape(14.dp))
                 .pointerInput(Unit) {
+                    // Clean two-finger pinch-to-zoom without interfering with single-finger tap-to-focus
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false)
+                        do {
+                            val event = awaitPointerEvent()
+                            val pressedCount = event.changes.count { it.pressed }
+                            if (pressedCount >= 2) {
+                                val zoomDelta = event.calculateZoom()
+                                if (abs(zoomDelta - 1f) > 0.004f) {
+                                    val next = (latestDisplayZoom * zoomDelta)
+                                        .coerceIn(latestMinZoom, 10.0f)
+                                    onZoomChange(next)
+                                    event.changes.forEach { it.consume() }
+                                }
+                            }
+                        } while (event.changes.any { it.pressed })
+                    }
+                }
+                .pointerInput(Unit) {
                     detectTapGestures { offset ->
                         focusReticle = offset
                         val nx = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
@@ -283,11 +331,13 @@ fun CameraScreen(
                 factory = { ctx ->
                     FilmViewfinderGLView(ctx, onSurfaceTextureReady).apply {
                         setGrainAmount(recipe.grainStrength)
+                        setDigitalZoom(digitalCropFactor)
                     }
                 },
                 update = { glView ->
                     glView.setPreviewBufferAspect(previewBufferSize.first, previewBufferSize.second)
                     glView.setGrainAmount(recipe.grainStrength)
+                    glView.setDigitalZoom(digitalCropFactor)
                     if (lutBytes != null) {
                         glView.updateLut3d(lutBytes, lutSize)
                     }
@@ -366,51 +416,109 @@ fun CameraScreen(
                 }
             }
 
-            // Focal Length Switcher (dynamically probed from OPPO Find X8)
-            if (lenses.size > 1) {
-                Row(
+            // Floating Live Zoom Badge while pinching or zoomed digitally
+            if (showZoomHud && digitalCropFactor > 1.03f) {
+                Text(
+                    text = "${"%.1f".format(displayZoom)}x · 中心裁切",
+                    color = LumiColors.WarmAmber,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
                     modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 10.dp)
-                        .clip(RoundedCornerShape(20.dp))
+                        .align(Alignment.TopStart)
+                        .padding(start = 10.dp, top = 10.dp)
+                        .clip(RoundedCornerShape(14.dp))
                         .background(LumiColors.Obsidian.copy(alpha = 0.72f))
-                        .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(20.dp))
-                        .padding(horizontal = 6.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    lenses.forEach { lens ->
-                        val active = lens.id == selectedLens?.id
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(
-                                    if (active) LumiColors.WarmAmber else Color.Transparent
-                                )
-                                .clickable {
-                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                    onSelectLens(lens)
-                                }
-                                .padding(horizontal = 10.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)
-                        ) {
-                            Text(
-                                text = lens.label,
-                                color = if (active) LumiColors.Obsidian else LumiColors.PaperIvory,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
-                            )
-                            if (lens.supportsRaw) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(4.dp)
-                                        .clip(CircleShape)
-                                        .background(
-                                            if (active) LumiColors.Obsidian else LumiColors.WarmAmber
-                                        )
-                                )
+                        .border(1.dp, LumiColors.WarmAmber.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+
+            // Bottom-left Quick White Balance Lock Pill (AWB / 5500K / 6500K / 3200K)
+            val wbColor = when (wbPreset) {
+                WbPreset.AUTO -> LumiColors.PaperIvory
+                WbPreset.DAYLIGHT -> LumiColors.WarmAmber
+                WbPreset.CLOUDY -> Color(0xFFF2B63D)
+                WbPreset.TUNGSTEN -> Color(0xFF7CB7E8)
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 10.dp, bottom = 10.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(LumiColors.Obsidian.copy(alpha = 0.74f))
+                    .border(
+                        1.dp,
+                        if (wbPreset == WbPreset.AUTO) Color.White.copy(alpha = 0.16f) else wbColor.copy(alpha = 0.65f),
+                        RoundedCornerShape(16.dp)
+                    )
+                    .clickable {
+                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        onRecipeChange(recipe.copy(wbMode = wbPreset.next().code))
+                    }
+                    .padding(horizontal = 8.dp, vertical = 5.dp)
+            ) {
+                Text(
+                    text = if (wbPreset == WbPreset.AUTO) "AWB" else "${wbPreset.shortLabel} ${wbPreset.fullLabel}",
+                    color = wbColor,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+
+            // Optical + Digital Zoom Quick Switcher (0.6x / 1x / 2x / 3x / 6x + pinch live value)
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 10.dp, bottom = 10.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(LumiColors.Obsidian.copy(alpha = 0.74f))
+                    .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(20.dp))
+                    .padding(horizontal = 4.dp, vertical = 3.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val activeBucket = zoomPresets.minByOrNull { abs(it - displayZoom) } ?: 1.0f
+                zoomPresets.forEach { presetZ ->
+                    val isNearest = abs(presetZ - activeBucket) < 0.01f
+                    val isExact = abs(displayZoom - presetZ) < 0.12f
+                    val labelText = when {
+                        isNearest && !isExact -> "${"%.1f".format(displayZoom)}x"
+                        presetZ < 1f -> "0.6x"
+                        else -> "${presetZ.toInt()}x"
+                    }
+                    val opticalMatch = lenses.any { abs(it.baseZoomRatio - presetZ) < 0.15f && it.supportsRaw }
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(if (isNearest) LumiColors.WarmAmber else Color.Transparent)
+                            .clickable {
+                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                onZoomChange(presetZ)
                             }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = labelText,
+                            color = if (isNearest) LumiColors.Obsidian else LumiColors.PaperIvory,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = if (isNearest) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                        if (opticalMatch) {
+                            Box(
+                                modifier = Modifier
+                                    .size(3.5.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isNearest) LumiColors.Obsidian else LumiColors.WarmAmber)
+                            )
                         }
                     }
                 }

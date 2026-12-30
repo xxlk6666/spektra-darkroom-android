@@ -337,5 +337,10 @@ mod tests {
             base_rgb[0] >= 115 && base_rgb[1] >= 110 && base_rgb[2] >= 105,
             "Neutral midgray should be airy and well-exposed: got {base_rgb:?}"
         );
+
+        // Verify exact 2x center crop
+        let img = spektrafilm_math::image::ImageBuf::new(400, 300);
+        let cropped = raw_pipeline::crop_center_ratio(img, 2.0);
+        assert_eq!((cropped.width, cropped.height), (200, 150));
     }
 }

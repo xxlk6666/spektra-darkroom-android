@@ -241,6 +241,41 @@ fun DarkroomScreen(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            // White Balance Mode Lock Pill (AWB / 5500K / 6500K / 3200K)
+            val wbPreset = WbPreset.fromCode(recipe.wbMode)
+            val wbTintColor = when (wbPreset) {
+                WbPreset.AUTO -> LumiColors.MutedSand
+                WbPreset.DAYLIGHT -> LumiColors.WarmAmber
+                WbPreset.CLOUDY -> Color(0xFFF2B63D)
+                WbPreset.TUNGSTEN -> Color(0xFF7CB7E8)
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(
+                        if (wbPreset != WbPreset.AUTO) wbTintColor.copy(alpha = 0.18f)
+                        else LumiColors.Charcoal
+                    )
+                    .border(
+                        1.dp,
+                        if (wbPreset != WbPreset.AUTO) wbTintColor else LumiColors.Hairline,
+                        RoundedCornerShape(8.dp)
+                    )
+                    .clickable {
+                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        recipe = recipe.copy(wbMode = wbPreset.next().code)
+                    }
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                Text(
+                    text = if (wbPreset == WbPreset.AUTO) "白平衡: 自动" else "${wbPreset.shortLabel} ${wbPreset.fullLabel}",
+                    color = wbTintColor,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+
             // Auto-exposure toggle (handy for imported DNGs)
             Box(
                 modifier = Modifier

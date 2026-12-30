@@ -71,6 +71,9 @@ class LumiCameraController(
     private var activeRawCapture = false
     private var highlightProtectionEv = false
     private var preferHighResRaw = false
+    private var currentWbMode: String = "auto"
+    private var currentDigitalZoom: Float = 1.0f
+    private var pendingDisplayZoomLabel: String = "1x"
 
     private val captureLock = Any()
     private var pendingRawCallback: ((Result<CapturedRawPacket>) -> Unit)? = null
@@ -111,6 +114,23 @@ class LumiCameraController(
         } else {
             updateRepeatingPreview()
         }
+    }
+
+    fun setWbMode(wbMode: String) {
+        if (currentWbMode == wbMode) return
+        currentWbMode = wbMode
+        updateRepeatingPreview()
+    }
+
+    fun setDigitalZoom(cropZoom: Float) {
+        currentDigitalZoom = cropZoom.coerceIn(1f, 10f)
+    }
+
+    private fun camera2AwbModeFor(wbMode: String): Int = when (wbMode) {
+        "daylight" -> CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT
+        "cloudy" -> CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT
+        "tungsten" -> CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT
+        else -> CaptureRequest.CONTROL_AWB_MODE_AUTO
     }
 
     @SuppressLint("MissingPermission")
@@ -256,7 +276,7 @@ class LumiCameraController(
                     CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
                 )
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                set(CaptureRequest.CONTROL_AWB_MODE, camera2AwbModeFor(currentWbMode))
                 set(
                     CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
                     CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON
@@ -306,10 +326,13 @@ class LumiCameraController(
         val chars = currentCharacteristics ?: return
         val activeRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
 
-        // Map portrait view coords (normX, normY) into landscape 90-deg sensor active array
-        val sensorX = (normY.coerceIn(0f, 1f) * activeRect.width()).toInt()
-        val sensorY = ((1f - normX.coerceIn(0f, 1f)) * activeRect.height()).toInt()
-        val half = (minOf(activeRect.width(), activeRect.height()) * 0.08f).toInt().coerceAtLeast(64)
+        // Map portrait view coords (normX, normY) through active digital zoom into landscape sensor array
+        val z = currentDigitalZoom.coerceIn(1f, 10f)
+        val effX = (0.5f + (normX.coerceIn(0f, 1f) - 0.5f) / z).coerceIn(0f, 1f)
+        val effY = (0.5f + (normY.coerceIn(0f, 1f) - 0.5f) / z).coerceIn(0f, 1f)
+        val sensorX = (effY * activeRect.width()).toInt()
+        val sensorY = ((1f - effX) * activeRect.height()).toInt()
+        val half = ((minOf(activeRect.width(), activeRect.height()) * 0.08f) / z).toInt().coerceAtLeast(48)
         val rect = Rect(
             (sensorX - half).coerceAtLeast(0),
             (sensorY - half).coerceAtLeast(0),
@@ -324,6 +347,7 @@ class LumiCameraController(
                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
                 set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(meterRect))
                 set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(meterRect))
+                set(CaptureRequest.CONTROL_AWB_MODE, camera2AwbModeFor(currentWbMode))
                 set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
                 set(
                     CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
@@ -342,6 +366,7 @@ class LumiCameraController(
         dngTargetFile: File,
         jpegFallbackTargetFile: File,
         deviceOrientationDeg: Int,
+        displayZoomLabel: String,
         onRawCaptured: (Result<CapturedRawPacket>) -> Unit,
         onJpegCaptured: (Result<CapturedJpegPacket>) -> Unit
     ) {
@@ -363,6 +388,7 @@ class LumiCameraController(
             pendingDngTargetFile = dngTargetFile
             pendingJpegTargetFile = jpegFallbackTargetFile
             pendingDeviceRotationDeg = deviceOrientationDeg
+            pendingDisplayZoomLabel = displayZoomLabel
         }
 
         try {
@@ -374,7 +400,7 @@ class LumiCameraController(
                     CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
                 )
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                set(CaptureRequest.CONTROL_AWB_MODE, camera2AwbModeFor(currentWbMode))
                 set(
                     CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
                     CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON
@@ -440,7 +466,7 @@ class LumiCameraController(
         val chars = currentCharacteristics ?: return
         val cb = pendingRawCallback ?: return
         val dngTarget = pendingDngTargetFile
-        val lensLabel = currentLens?.label ?: "1x"
+        val lensLabel = pendingDisplayZoomLabel.ifEmpty { currentLens?.label ?: "1x" }
         val devRot = pendingDeviceRotationDeg
 
         stagedRawImage = null
@@ -490,7 +516,7 @@ class LumiCameraController(
     private fun handleJpegImage(img: Image) {
         val cb: ((Result<CapturedJpegPacket>) -> Unit)?
         val target: File?
-        val lensLabel = currentLens?.label ?: "1x"
+        val lensLabel = pendingDisplayZoomLabel.ifEmpty { currentLens?.label ?: "1x" }
         synchronized(captureLock) {
             cb = pendingJpegCallback
             target = pendingJpegTargetFile
@@ -611,7 +637,8 @@ class LumiCameraController(
             neutralPoint = neutralPoint,
             rotationDeg = uprightRot,
             baselineExposureScale = baselineScale,
-            postRawSensitivityBoost = postRawBoost
+            postRawSensitivityBoost = postRawBoost,
+            digitalZoom = currentDigitalZoom.coerceIn(1f, 10f)
         )
     }
 

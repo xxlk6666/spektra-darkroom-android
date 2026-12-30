@@ -53,6 +53,9 @@ pub struct RawCaptureMeta {
     /// Android `CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST` (100 = 1.0x, 200 = +1 EV, etc.)
     #[serde(default = "default_boost")]
     pub post_raw_sensitivity_boost: f32,
+    /// Digital center-crop zoom ratio (>= 1.0) applied after demosaicing & upright rotation
+    #[serde(default = "default_one")]
+    pub digital_zoom: f32,
 }
 
 fn default_illum1() -> i32 {
@@ -203,13 +206,36 @@ fn bradford_adapt(src_xyz: [f64; 3], dst_xyz: [f64; 3]) -> Mat3 {
     mat3_mul(m_inv, mat3_mul(diag, M_BFD))
 }
 
-fn compute_dng_color_transform(meta: &RawCaptureMeta) -> ([f32; 3], [[f32; 3]; 3]) {
-    let neutral = [
-        (meta.neutral_point[0] as f64).clamp(0.05, 5.0),
-        (meta.neutral_point[1] as f64).clamp(0.05, 5.0),
-        (meta.neutral_point[2] as f64).clamp(0.05, 5.0),
-    ];
+/// Planckian / CIE daylight locus approximation: Kelvin -> normalized CIE XYZ (Y = 1.0).
+fn kelvin_to_xyz(kelvin: f64) -> [f64; 3] {
+    let t = kelvin.clamp(2200.0, 12000.0);
+    let x = if t <= 4000.0 {
+        -0.2661239e9 / (t * t * t) - 0.2343589e6 / (t * t) + 0.8776956e3 / t + 0.179910
+    } else {
+        -3.0258469e9 / (t * t * t) + 2.1070379e6 / (t * t) + 0.2226347e3 / t + 0.240390
+    };
+    let y = if t <= 2222.0 {
+        -1.1063814 * x * x * x - 1.34811020 * x * x + 2.18555832 * x - 0.20219683
+    } else if t <= 4000.0 {
+        -0.9549476 * x * x * x - 1.37418593 * x * x + 2.09137015 * x - 0.16748867
+    } else {
+        3.0817580 * x * x * x - 5.87338670 * x * x + 3.75112997 * x - 0.37001483
+    };
+    let y_safe = y.max(1e-4);
+    let z = (1.0 - x - y_safe).max(0.0);
+    [x / y_safe, 1.0, z / y_safe]
+}
 
+fn target_kelvin_for_wb_mode(wb_mode: &str) -> Option<f64> {
+    match wb_mode {
+        "daylight" => Some(5500.0),
+        "cloudy" => Some(6500.0),
+        "tungsten" => Some(3200.0),
+        _ => None,
+    }
+}
+
+fn compute_dng_color_transform(meta: &RawCaptureMeta, wb_mode: &str) -> ([f32; 3], [[f32; 3]; 3]) {
     let cm1 = slice_to_mat3(&meta.color_matrix1);
     let cm2 = slice_to_mat3(&meta.color_matrix2);
     let cal1 = slice_to_mat3(&meta.calibration_matrix1).unwrap_or(IDENT3);
@@ -217,30 +243,71 @@ fn compute_dng_color_transform(meta: &RawCaptureMeta) -> ([f32; 3], [[f32; 3]; 3
     let fm1 = slice_to_mat3(&meta.forward_matrix1);
     let fm2 = slice_to_mat3(&meta.forward_matrix2);
 
-    let mut t = 0.5_f64;
-    if let (Some(m1), Some(m2)) = (cm1, cm2) {
-        let t1 = illuminant_kelvin(meta.illuminant1);
-        let t2 = illuminant_kelvin(meta.illuminant2);
-        let inv_t1 = 1.0 / t1;
-        let inv_t2 = 1.0 / t2;
-        for _ in 0..8 {
-            let cm = mat3_lerp(m1, m2, t);
-            let cal = mat3_lerp(cal1, cal2, t);
-            let xyz_to_cam = mat3_mul(cal, cm);
-            if let Some(cam_to_xyz) = mat3_inv(xyz_to_cam) {
-                let xyz = mat3_vec(cam_to_xyz, neutral);
-                let sum = (xyz[0] + xyz[1] + xyz[2]).max(1e-6);
-                let cct = xy_to_cct(xyz[0] / sum, xyz[1] / sum);
-                let inv_cct = 1.0 / cct;
-                let denom = inv_t2 - inv_t1;
-                if denom.abs() > 1e-9 {
-                    t = ((inv_cct - inv_t1) / denom).clamp(0.0, 1.0);
+    // If a physical Kelvin film WB lock is selected (5500K / 6500K / 3200K) and the sensor
+    // provides dual-illuminant DNG matrices, compute the exact physical camera neutral point
+    // for that illuminant directly from ColorMatrix(T) * XYZ(T) — just like real analog film!
+    let (neutral, t) = if let (Some(target_k), Some(m1)) = (target_kelvin_for_wb_mode(wb_mode), cm1) {
+        let t_interp = if let Some(_m2) = cm2 {
+            let t1 = illuminant_kelvin(meta.illuminant1);
+            let t2 = illuminant_kelvin(meta.illuminant2);
+            let denom = (1.0 / t2) - (1.0 / t1);
+            if denom.abs() > 1e-9 {
+                ((1.0 / target_k - 1.0 / t1) / denom).clamp(0.0, 1.0)
+            } else {
+                0.5
+            }
+        } else {
+            0.0
+        };
+        let cm = if let Some(m2) = cm2 {
+            mat3_lerp(m1, m2, t_interp)
+        } else {
+            m1
+        };
+        let cal = mat3_lerp(cal1, cal2, t_interp);
+        let xyz_k = kelvin_to_xyz(target_k);
+        let cam_n = mat3_vec(mat3_mul(cal, cm), xyz_k);
+        let g = cam_n[1].max(1e-4);
+        (
+            [
+                (cam_n[0] / g).clamp(0.05, 5.0),
+                1.0,
+                (cam_n[2] / g).clamp(0.05, 5.0),
+            ],
+            t_interp,
+        )
+    } else {
+        let neutral = [
+            (meta.neutral_point[0] as f64).clamp(0.05, 5.0),
+            (meta.neutral_point[1] as f64).clamp(0.05, 5.0),
+            (meta.neutral_point[2] as f64).clamp(0.05, 5.0),
+        ];
+        let mut t = 0.5_f64;
+        if let (Some(m1), Some(m2)) = (cm1, cm2) {
+            let t1 = illuminant_kelvin(meta.illuminant1);
+            let t2 = illuminant_kelvin(meta.illuminant2);
+            let inv_t1 = 1.0 / t1;
+            let inv_t2 = 1.0 / t2;
+            for _ in 0..8 {
+                let cm = mat3_lerp(m1, m2, t);
+                let cal = mat3_lerp(cal1, cal2, t);
+                let xyz_to_cam = mat3_mul(cal, cm);
+                if let Some(cam_to_xyz) = mat3_inv(xyz_to_cam) {
+                    let xyz = mat3_vec(cam_to_xyz, neutral);
+                    let sum = (xyz[0] + xyz[1] + xyz[2]).max(1e-6);
+                    let cct = xy_to_cct(xyz[0] / sum, xyz[1] / sum);
+                    let inv_cct = 1.0 / cct;
+                    let denom = inv_t2 - inv_t1;
+                    if denom.abs() > 1e-9 {
+                        t = ((inv_cct - inv_t1) / denom).clamp(0.0, 1.0);
+                    }
                 }
             }
+        } else {
+            t = 0.0;
         }
-    } else {
-        t = 0.0;
-    }
+        (neutral, t)
+    };
 
     let cal = mat3_lerp(cal1, cal2, t);
     let cal_inv = mat3_inv(cal).unwrap_or(IDENT3);
@@ -509,6 +576,7 @@ fn chroma_denoise_linear(img: &mut ImageBuf) {
 pub fn develop_camera2_raw(
     raw_bytes: &[u8],
     meta: &RawCaptureMeta,
+    wb_mode: &str,
     fast_half_res: bool,
 ) -> Result<ImageBuf, String> {
     let w = meta.width as usize;
@@ -552,13 +620,14 @@ pub fn develop_camera2_raw(
         }
     });
 
-    let mut img = if fast_half_res {
+    let use_half = fast_half_res && meta.digital_zoom <= 1.35;
+    let mut img = if use_half {
         demosaic_half_res(&bayer, w, h, meta.cfa_pattern)
     } else {
         demosaic_malvar_he_cutler(&bayer, w, h, meta.cfa_pattern)
     };
 
-    let (wb_gains, cam_to_srgb) = compute_dng_color_transform(meta);
+    let (wb_gains, cam_to_srgb) = compute_dng_color_transform(meta, wb_mode);
     let base_scale = if meta.baseline_exposure_scale > 0.05 && meta.baseline_exposure_scale.is_finite() {
         meta.baseline_exposure_scale
     } else {
@@ -609,7 +678,31 @@ pub fn develop_camera2_raw(
     // Edge-preserving chroma denoise eliminates single-frame shadow green/red blotches
     chroma_denoise_linear(&mut img);
 
-    Ok(rotate_image_buf(img, meta.rotation_deg))
+    let upright = rotate_image_buf(img, meta.rotation_deg);
+    Ok(crop_center_ratio(upright, meta.digital_zoom))
+}
+
+/// Exact optical-center crop by `zoom_ratio` (>= 1.0) with zero interpolation blur.
+pub fn crop_center_ratio(img: ImageBuf, zoom_ratio: f32) -> ImageBuf {
+    let z = zoom_ratio.clamp(1.0, 10.0);
+    if z <= 1.01 {
+        return img;
+    }
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let cw = ((w as f32 / z).round() as usize).clamp(32, w);
+    let ch = ((h as f32 / z).round() as usize).clamp(32, h);
+    let x0 = (w - cw) / 2;
+    let y0 = (h - ch) / 2;
+
+    let mut out = vec![from_f32(0.0); cw * ch * 3];
+    for y in 0..ch {
+        let src_start = ((y0 + y) * w + x0) * 3;
+        let dst_start = y * cw * 3;
+        out[dst_start..dst_start + cw * 3]
+            .copy_from_slice(&img.data[src_start..src_start + cw * 3]);
+    }
+    ImageBuf::from_data(cw as u32, ch as u32, out)
 }
 
 fn demosaic_half_res(bayer: &[f32], w: usize, h: usize, cfa: u32) -> ImageBuf {
@@ -881,11 +974,15 @@ pub fn downscale_if_needed(img: ImageBuf, max_dim: u32) -> ImageBuf {
     ImageBuf::from_data(nw, nh, out)
 }
 
+/// Load a DNG/RAW/JPEG/PNG/TIFF file into linear sRGB `ImageBuf`.
+/// Returns `(image, used_native_dng_wb_lock)`.
 pub fn load_file_to_linear_srgb(
     input_path: &Path,
     meta_path: Option<&Path>,
+    wb_mode: &str,
+    crop_zoom: f32,
     fast_half_res: bool,
-) -> Result<ImageBuf, String> {
+) -> Result<(ImageBuf, bool), String> {
     let ext = input_path
         .extension()
         .and_then(|e| e.to_str())
@@ -909,7 +1006,14 @@ pub fn load_file_to_linear_srgb(
                                     }
                                     let mut packed_meta = meta;
                                     packed_meta.row_stride = packed_meta.width * 2;
-                                    return develop_camera2_raw(&bytes, &packed_meta, fast_half_res);
+                                    let has_cm = packed_meta.color_matrix1.len() >= 9;
+                                    let img = develop_camera2_raw(
+                                        &bytes,
+                                        &packed_meta,
+                                        wb_mode,
+                                        fast_half_res,
+                                    )?;
+                                    return Ok((img, has_cm));
                                 }
                             }
                         }
@@ -919,7 +1023,8 @@ pub fn load_file_to_linear_srgb(
         }
 
         // External RAW / OPPO Find X8 Master Mode RAW & RAW MAX DNG (with automatic EXIF orientation!)
-        return load_dng_via_rawler(input_path);
+        let img = load_dng_via_rawler(input_path)?;
+        return Ok((crop_center_ratio(img, crop_zoom), false));
     }
 
     let mut reader = image::ImageReader::open(input_path)
@@ -935,7 +1040,8 @@ pub fn load_file_to_linear_srgb(
         .into_par_iter()
         .map(|v| from_f32(srgb_to_linear_f32(v.clamp(0.0, 1.0))))
         .collect();
-    Ok(ImageBuf::from_data(w, h, data))
+    let img = ImageBuf::from_data(w, h, data);
+    Ok((crop_center_ratio(img, crop_zoom), false))
 }
 
 fn load_dng_via_rawler(path: &Path) -> Result<ImageBuf, String> {

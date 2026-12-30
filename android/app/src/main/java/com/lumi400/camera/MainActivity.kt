@@ -182,7 +182,18 @@ private fun Lumi400App(
     var settings by remember { mutableStateOf(AppSettings()) }
 
     var lenses by remember { mutableStateOf<List<CameraLensInfo>>(emptyList()) }
-    var selectedLens by remember { mutableStateOf<CameraLensInfo?>(null) }
+    var displayZoom by remember { mutableStateOf(1.0f) }
+    val selectedLens = remember(lenses, displayZoom) {
+        if (lenses.isEmpty()) null
+        else {
+            val candidates = lenses.filter { it.baseZoomRatio <= displayZoom + 0.03f }
+            candidates.maxByOrNull { it.baseZoomRatio } ?: lenses.minByOrNull { it.baseZoomRatio }
+        }
+    }
+    val digitalCropFactor = remember(selectedLens, displayZoom) {
+        val base = selectedLens?.baseZoomRatio?.coerceAtLeast(0.5f) ?: 1.0f
+        (displayZoom / base).coerceIn(1.0f, 10.0f)
+    }
     var diagnosticReport by remember { mutableStateOf("正在探测相机硬件...") }
     var telemetry by remember { mutableStateOf(CameraTelemetry()) }
     var previewBufferSize by remember { mutableStateOf(1440 to 1080) }
@@ -418,23 +429,28 @@ private fun Lumi400App(
             }
             lenses = probe.lenses
             diagnosticReport = probe.diagnosticReport
-            if (selectedLens == null) {
-                selectedLens = probe.lenses.firstOrNull { it.label == "1x" && it.supportsRaw }
-                    ?: probe.lenses.firstOrNull { it.supportsRaw }
-                    ?: probe.lenses.firstOrNull()
-            }
         }
     }
 
-    // Open or close Camera2 cleanly when page/lifecycle/lens/surface changes
-    LaunchedEffect(page, isResumed, hasCameraPermission, selectedLens, surfaceTexture) {
+    // Keep digital crop zoom & hardware AWB lock synced into CameraController without reopening lens
+    LaunchedEffect(digitalCropFactor) {
+        cameraController.setDigitalZoom(digitalCropFactor)
+    }
+    LaunchedEffect(recipe.wbMode) {
+        cameraController.setWbMode(recipe.wbMode)
+    }
+
+    // Open or close Camera2 cleanly when page/lifecycle/physical lens/surface changes
+    LaunchedEffect(page, isResumed, hasCameraPermission, selectedLens?.id, surfaceTexture) {
         if (page == AppPage.CAMERA && isResumed && hasCameraPermission && selectedLens != null && surfaceTexture != null) {
+            cameraController.setWbMode(recipe.wbMode)
+            cameraController.setDigitalZoom(digitalCropFactor)
             cameraController.updateSettings(
                 highlightProtect = settings.highlightProtectionEv,
                 highResRaw = settings.preferHighResRaw,
                 keepDng = settings.keepRawDng
             )
-            cameraController.openLens(selectedLens!!, surfaceTexture!!)
+            cameraController.openLens(selectedLens, surfaceTexture!!)
         } else {
             cameraController.closeCamera()
         }
@@ -498,6 +514,8 @@ private fun Lumi400App(
                 recipe = recipe,
                 lenses = lenses,
                 selectedLens = selectedLens,
+                displayZoom = displayZoom,
+                digitalCropFactor = digitalCropFactor,
                 telemetry = telemetry,
                 settings = settings,
                 latestPhoto = photos.firstOrNull(),
@@ -508,7 +526,10 @@ private fun Lumi400App(
                 lutSize = lutSize,
                 previewBufferSize = previewBufferSize,
                 onSurfaceTextureReady = { st -> surfaceTexture = st },
-                onSelectLens = { selectedLens = it },
+                onZoomChange = { z ->
+                    val minZ = lenses.minOfOrNull { it.baseZoomRatio }?.coerceAtMost(1.0f) ?: 1.0f
+                    displayZoom = z.coerceIn(minZ, 10.0f)
+                },
                 onRecipeChange = { recipe = it },
                 onSelectPreset = { preset ->
                     recipe = recipe.copy(
@@ -525,13 +546,19 @@ private fun Lumi400App(
                     shutterFlashTick += 1
                     val id = "LUMI_${SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())}"
                     val slot = repository.createPhotoSlot(id)
-                    val captureRecipe = recipe.copy()
+                    val zoomLabel = if (kotlin.math.abs(displayZoom - kotlin.math.round(displayZoom)) < 0.06f && displayZoom >= 1f) {
+                        "${displayZoom.toInt()}x"
+                    } else {
+                        "${"%.1f".format(displayZoom)}x"
+                    }
+                    val captureRecipe = recipe.copy(cropZoom = digitalCropFactor)
                     val devOrient = getDeviceOrientation()
 
                     cameraController.captureStill(
                         dngTargetFile = slot.rawFile,
                         jpegFallbackTargetFile = slot.fallbackJpegFile,
                         deviceOrientationDeg = devOrient,
+                        displayZoomLabel = zoomLabel,
                         onRawCaptured = { rawRes ->
                             scope.launch {
                                 isCapturing = false

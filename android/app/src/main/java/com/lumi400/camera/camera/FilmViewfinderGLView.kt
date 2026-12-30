@@ -51,6 +51,11 @@ class FilmViewfinderGLView(
         requestRender()
     }
 
+    fun setDigitalZoom(zoom: Float) {
+        renderer.digitalZoom = zoom.coerceIn(1f, 10f)
+        requestRender()
+    }
+
     fun releaseSurface() {
         queueEvent { renderer.release() }
     }
@@ -80,6 +85,8 @@ private class FilmViewfinderRenderer(
     private var camHeight = 1080
     @Volatile
     var grainAmount: Float = 0.7f
+    @Volatile
+    var digitalZoom: Float = 1.0f
 
     private val lutLock = Any()
     private var pendingLutBytes: ByteArray? = null
@@ -97,6 +104,7 @@ private class FilmViewfinderRenderer(
     private var uLutSize = 0
     private var uGrain = 0
     private var uTime = 0
+    private var uDigitalZoom = 0
 
     private val quadVertices: FloatBuffer = ByteBuffer.allocateDirect(4 * 4 * 4)
         .order(ByteOrder.nativeOrder())
@@ -141,6 +149,7 @@ private class FilmViewfinderRenderer(
         uLutSize = GLES30.glGetUniformLocation(program, "uLutSize")
         uGrain = GLES30.glGetUniformLocation(program, "uGrain")
         uTime = GLES30.glGetUniformLocation(program, "uTime")
+        uDigitalZoom = GLES30.glGetUniformLocation(program, "uDigitalZoom")
 
         val texIds = IntArray(2)
         GLES30.glGenTextures(2, texIds, 0)
@@ -259,6 +268,7 @@ private class FilmViewfinderRenderer(
         GLES30.glUniform1f(uLutSize, pendingLutSize.toFloat())
         GLES30.glUniform1f(uGrain, grainAmount)
         GLES30.glUniform1f(uTime, frameCounter)
+        GLES30.glUniform1f(uDigitalZoom, digitalZoom.coerceIn(1f, 10f))
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
@@ -326,11 +336,13 @@ private class FilmViewfinderRenderer(
             in vec2 aTexCoord;
             uniform mat4 uStMatrix;
             uniform mat4 uMvpMatrix;
+            uniform float uDigitalZoom;
             out vec2 vTexCoord;
             out vec2 vScreenUv;
             void main() {
                 gl_Position = uMvpMatrix * vec4(aPosition, 0.0, 1.0);
-                vec4 tc = uStMatrix * vec4(aTexCoord, 0.0, 1.0);
+                vec2 zoomedUv = (aTexCoord - 0.5) / max(uDigitalZoom, 1.0) + 0.5;
+                vec4 tc = uStMatrix * vec4(zoomedUv, 0.0, 1.0);
                 vTexCoord = tc.xy;
                 vScreenUv = aTexCoord;
             }
