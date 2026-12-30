@@ -427,6 +427,16 @@ fn shading_channel(cfa: u32, x: usize, y: usize) -> usize {
 }
 
 #[inline]
+pub fn shading_channel_pub(cfa: u32, x: usize, y: usize) -> usize {
+    shading_channel(cfa, x, y)
+}
+
+#[inline]
+pub fn sample_lens_shading_pub(meta: &RawCaptureMeta, x: usize, y: usize, ch: usize) -> f32 {
+    sample_lens_shading(meta, x, y, ch)
+}
+
+#[inline]
 fn sample_lens_shading(meta: &RawCaptureMeta, x: usize, y: usize, ch: usize) -> f32 {
     let cols = meta.shading_cols as usize;
     let rows = meta.shading_rows as usize;
@@ -620,11 +630,35 @@ pub fn develop_camera2_raw(
         }
     });
 
+    develop_normalized_bayer(&bayer, meta, wb_mode, false, fast_half_res)
+}
+
+/// Develop an already black-normalized + lens-shading-corrected linear Bayer plane
+/// (either single-frame or multi-frame ProRAW merged with >1.0 HDR highlight headroom)
+/// into calibrated, upright, cropped Linear sRGB `ImageBuf`.
+pub fn develop_normalized_bayer(
+    bayer: &[f32],
+    meta: &RawCaptureMeta,
+    wb_mode: &str,
+    is_hdr_merged: bool,
+    fast_half_res: bool,
+) -> Result<ImageBuf, String> {
+    let w = meta.width as usize;
+    let h = meta.height as usize;
+    if bayer.len() != w * h {
+        return Err(format!(
+            "bayer length mismatch: {} != {}x{}",
+            bayer.len(),
+            w,
+            h
+        ));
+    }
+
     let use_half = fast_half_res && meta.digital_zoom <= 1.35;
     let mut img = if use_half {
-        demosaic_half_res(&bayer, w, h, meta.cfa_pattern)
+        demosaic_half_res(bayer, w, h, meta.cfa_pattern)
     } else {
-        demosaic_malvar_he_cutler(&bayer, w, h, meta.cfa_pattern)
+        demosaic_malvar_he_cutler(bayer, w, h, meta.cfa_pattern)
     };
 
     let (wb_gains, cam_to_srgb) = compute_dng_color_transform(meta, wb_mode);
@@ -633,12 +667,13 @@ pub fn develop_camera2_raw(
     } else {
         1.0
     };
-    // Restore Android Camera2 post-RAW digital gain (fixes 1-3 stop indoor underexposure!)
     let post_raw_gain = (meta.post_raw_sensitivity_boost / 100.0).clamp(0.5, 16.0);
     let total_gain = base_scale * post_raw_gain;
 
-    let raw_clip_start = 0.90_f32;
-    let raw_clip_end = 1.02_f32;
+    // For ProRAW multi-frame HDR bursts with a -2 EV highlight bracket, values up to ~3.5
+    // carry true unclipped color — do NOT desaturate highlights prematurely at 0.90!
+    let raw_clip_start = if is_hdr_merged { 3.30_f32 } else { 0.90_f32 };
+    let raw_clip_end = if is_hdr_merged { 3.95_f32 } else { 1.02_f32 };
     let max_wb = wb_gains[0].max(wb_gains[1]).max(wb_gains[2]).max(1.0);
 
     img.data.par_chunks_exact_mut(3).for_each(|px| {
@@ -675,8 +710,10 @@ pub fn develop_camera2_raw(
         px[2] = from_f32(b);
     });
 
-    // Edge-preserving chroma denoise eliminates single-frame shadow green/red blotches
-    chroma_denoise_linear(&mut img);
+    // Edge-preserving chroma denoise (gentle polish even after multi-frame merge, crucial for single-frame)
+    if !is_hdr_merged {
+        chroma_denoise_linear(&mut img);
+    }
 
     let upright = rotate_image_buf(img, meta.rotation_deg);
     Ok(crop_center_ratio(upright, meta.digital_zoom))
@@ -988,6 +1025,27 @@ pub fn load_file_to_linear_srgb(
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+
+    // Native ProRAW merged half-float HDR Bayer archive (`LUMIF16B`):
+    // preserves 12-frame DCT-Wiener denoising + >1.0 linear HDR highlights + Kelvin WB lock!
+    if ext == "lraw" {
+        if let Some(mp) = meta_path {
+            if mp.exists() {
+                let meta_str = std::fs::read_to_string(mp)
+                    .map_err(|e| format!("read lraw meta: {e}"))?;
+                let mut meta: RawCaptureMeta = serde_json::from_str(&meta_str)
+                    .map_err(|e| format!("parse lraw meta: {e}"))?;
+                let (w, h, mut bayer) = crate::burst_merge::load_merged_f16_bayer(input_path)?;
+                meta.width = w;
+                meta.height = h;
+                crate::burst_merge::apply_lens_shading_to_norm_bayer(&mut bayer, &meta);
+                let has_cm = meta.color_matrix1.len() >= 9;
+                let img = develop_normalized_bayer(&bayer, &meta, wb_mode, true, fast_half_res)?;
+                return Ok((img, has_cm));
+            }
+        }
+        return Err("missing metadata sidecar for .lraw ProRAW negative".to_string());
+    }
 
     if matches!(
         ext.as_str(),

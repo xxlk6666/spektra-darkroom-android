@@ -9,9 +9,12 @@ use spektrafilm_gpu::ComputeBackend;
 use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::precision::{from_f32, to_f32};
 
+use crate::burst_merge::{
+    BurstSession, apply_lens_shading_to_norm_bayer, merge_burst, save_merged_f16_bayer,
+};
 use crate::raw_pipeline::{
-    RawCaptureMeta, develop_camera2_raw, downscale_if_needed, load_file_to_linear_srgb,
-    srgb_to_linear_f32,
+    RawCaptureMeta, develop_camera2_raw, develop_normalized_bayer, downscale_if_needed,
+    load_file_to_linear_srgb, srgb_to_linear_f32,
 };
 use crate::recipe::{LumiRecipe, apply_pre_film_adjustments, to_runtime_params};
 
@@ -46,9 +49,109 @@ struct EngineContext {
 }
 
 static ENGINE: OnceLock<Mutex<Option<EngineContext>>> = OnceLock::new();
+static BURST: OnceLock<Mutex<Option<BurstSession>>> = OnceLock::new();
 
 fn engine_slot() -> &'static Mutex<Option<EngineContext>> {
     ENGINE.get_or_init(|| Mutex::new(None))
+}
+
+fn burst_slot() -> &'static Mutex<Option<BurstSession>> {
+    BURST.get_or_init(|| Mutex::new(None))
+}
+
+pub fn burst_begin(width: u32, height: u32, cfa_pattern: u32, white_level: f32) -> Result<(), String> {
+    let mut guard = burst_slot().lock().map_err(|_| "burst lock poisoned")?;
+    *guard = Some(BurstSession::new(
+        width as usize,
+        height as usize,
+        cfa_pattern,
+        white_level,
+    ));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn burst_add_frame(
+    raw_bytes: &[u8],
+    row_stride: u32,
+    exposure_ns: i64,
+    iso: i32,
+    post_raw_boost: f32,
+    black_level: [f32; 4],
+    noise_s: f32,
+    noise_o: f32,
+    is_bracket: bool,
+) -> Result<usize, String> {
+    let mut guard = burst_slot().lock().map_err(|_| "burst lock poisoned")?;
+    let session = guard.as_mut().ok_or("burst session not started")?;
+    session.push_raw_bytes(
+        raw_bytes,
+        row_stride as usize,
+        exposure_ns,
+        iso,
+        post_raw_boost,
+        black_level,
+        noise_s,
+        noise_o,
+        is_bracket,
+    )
+}
+
+pub fn burst_abort() {
+    if let Ok(mut guard) = burst_slot().lock() {
+        *guard = None;
+    }
+}
+
+/// Merge all streamed frames via ProRAW 2D-DCT Wiener temporal merge + `-2 EV` linear HDR
+/// bracket recovery, archive the merged half-float Bayer negative (`out_lraw_path`), and
+/// immediately develop through `spektrafilm-rs` into JPEG + positive/negative thumbnails.
+#[allow(clippy::too_many_arguments)]
+pub fn burst_finish_and_develop(
+    meta: &RawCaptureMeta,
+    recipe: &LumiRecipe,
+    out_lraw_path: &Path,
+    out_jpeg_path: &Path,
+    out_thumb_path: &Path,
+    out_neg_thumb_path: &Path,
+) -> Result<(u32, u32, usize, usize), String> {
+    let session = {
+        let mut guard = burst_slot().lock().map_err(|_| "burst lock poisoned")?;
+        guard.take().ok_or("no active burst session")?
+    };
+
+    let mut merged = merge_burst(&session)?;
+    let n_normal = merged.merged_normal_count;
+    let n_bracket = merged.merged_bracket_count;
+    let is_hdr = n_bracket > 0 || n_normal >= 3;
+
+    // Archive un-shaded merged linear f16 Bayer (preserves >1.0 HDR highlights + all 12-frame denoise!)
+    save_merged_f16_bayer(
+        out_lraw_path,
+        &merged.bayer,
+        merged.width as u32,
+        merged.height as u32,
+    )?;
+
+    // Apply Find X8 LensShadingMap before demosaic & color calibration
+    let mut eff_meta = meta.clone();
+    eff_meta.width = merged.width as u32;
+    eff_meta.height = merged.height as u32;
+    apply_lens_shading_to_norm_bayer(&mut merged.bayer, &eff_meta);
+
+    let has_cm = eff_meta.color_matrix1.len() >= 9;
+    let linear_full =
+        develop_normalized_bayer(&merged.bayer, &eff_meta, &recipe.wb_mode, is_hdr, false)?;
+
+    let (w, h) = develop_linear_and_save_bundle(
+        linear_full,
+        recipe,
+        has_cm,
+        out_jpeg_path,
+        out_thumb_path,
+        out_neg_thumb_path,
+    )?;
+    Ok((w, h, n_normal, n_bracket))
 }
 
 /// Initialize the spectral film engine with the extracted `spektrafilm` data directory.

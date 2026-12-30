@@ -6,6 +6,7 @@ import android.content.Context
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -21,6 +22,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lumi400.camera.engine.AppSettings
+import com.lumi400.camera.engine.ProRawBurstMode
 import com.lumi400.camera.ui.theme.LumiColors
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -74,6 +76,69 @@ fun DiagnosticsAndSettingsSheet(
                         fontSize = 13.sp,
                         fontFamily = FontFamily.Monospace
                     )
+                }
+            }
+
+            // ProRAW Multi-Frame Burst Mode Selector
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "内置相机 ProRAW 多帧频域融合",
+                    color = LumiColors.PaperIvory,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    text = "学习 Apple ProRAW / HDR+：按光线自适应连拍 5～12 帧 + 1 帧 -2EV 纯线性高光融合，三层金字塔对齐 + 2D-DCT 维纳降噪防鬼影",
+                    color = LumiColors.SubText,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    ProRawBurstMode.entries.forEach { mode ->
+                        val selected = settings.proRawBurstMode == mode
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(
+                                    if (selected) LumiColors.WarmAmber.copy(alpha = 0.2f)
+                                    else LumiColors.Obsidian
+                                )
+                                .border(
+                                    1.dp,
+                                    if (selected) LumiColors.WarmAmber else LumiColors.Hairline,
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .clickable {
+                                    onUpdateSettings(settings.copy(proRawBurstMode = mode))
+                                }
+                                .padding(horizontal = 8.dp, vertical = 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = mode.shortLabel,
+                                color = if (selected) LumiColors.WarmAmber else LumiColors.PaperIvory,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                            Text(
+                                text = when (mode) {
+                                    ProRawBurstMode.AUTO -> "智能5~12帧"
+                                    ProRawBurstMode.MAX_12 -> "极限12帧"
+                                    ProRawBurstMode.SINGLE -> "1帧极速"
+                                },
+                                color = LumiColors.MutedSand,
+                                fontSize = 9.sp,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
                 }
             }
 

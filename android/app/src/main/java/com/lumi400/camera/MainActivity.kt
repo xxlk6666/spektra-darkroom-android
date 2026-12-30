@@ -205,6 +205,7 @@ private fun Lumi400App(
     var photos by remember { mutableStateOf<List<LightTablePhoto>>(emptyList()) }
     var activeDarkroomPhoto by remember { mutableStateOf<LightTablePhoto?>(null) }
     var isCapturing by remember { mutableStateOf(false) }
+    var burstProgress by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var developingCount by remember { mutableStateOf(0) }
     var shutterFlashTick by remember { mutableStateOf(0) }
     var isImporting by remember { mutableStateOf(false) }
@@ -448,7 +449,8 @@ private fun Lumi400App(
             cameraController.updateSettings(
                 highlightProtect = settings.highlightProtectionEv,
                 highResRaw = settings.preferHighResRaw,
-                keepDng = settings.keepRawDng
+                keepDng = settings.keepRawDng,
+                burstMode = settings.proRawBurstMode
             )
             cameraController.openLens(selectedLens, surfaceTexture!!)
         } else {
@@ -520,6 +522,7 @@ private fun Lumi400App(
                 settings = settings,
                 latestPhoto = photos.firstOrNull(),
                 isCapturing = isCapturing,
+                burstProgress = burstProgress,
                 isDevelopingCount = developingCount,
                 shutterFlashTick = shutterFlashTick,
                 lutBytes = lutBytes,
@@ -529,6 +532,17 @@ private fun Lumi400App(
                 onZoomChange = { z ->
                     val minZ = lenses.minOfOrNull { it.baseZoomRatio }?.coerceAtMost(1.0f) ?: 1.0f
                     displayZoom = z.coerceIn(minZ, 10.0f)
+                },
+                onCycleBurstMode = {
+                    val next = settings.proRawBurstMode.next()
+                    settings = settings.copy(proRawBurstMode = next)
+                    cameraController.updateSettings(
+                        highlightProtect = settings.highlightProtectionEv,
+                        highResRaw = settings.preferHighResRaw,
+                        keepDng = settings.keepRawDng,
+                        burstMode = next
+                    )
+                    Toast.makeText(context, "连拍模式: ${next.desc}", Toast.LENGTH_SHORT).show()
                 },
                 onRecipeChange = { recipe = it },
                 onSelectPreset = { preset ->
@@ -554,11 +568,74 @@ private fun Lumi400App(
                     val captureRecipe = recipe.copy(cropZoom = digitalCropFactor)
                     val devOrient = getDeviceOrientation()
 
-                    cameraController.captureStill(
+                    cameraController.capturePhoto(
                         dngTargetFile = slot.rawFile,
                         jpegFallbackTargetFile = slot.fallbackJpegFile,
                         deviceOrientationDeg = devOrient,
                         displayZoomLabel = zoomLabel,
+                        onBurstProgress = { got, total ->
+                            scope.launch(Dispatchers.Main) {
+                                burstProgress = got to total
+                            }
+                        },
+                        onBurstCaptured = { burstRes ->
+                            scope.launch {
+                                isCapturing = false
+                                burstProgress = null
+                                burstRes.onSuccess { packet ->
+                                    developingCount += 1
+                                    withContext(Dispatchers.IO) {
+                                        slot.metaFile.writeText(LumiEngine.json.encodeToString(packet.meta))
+                                    }
+                                    val devRes = LumiEngine.burstFinishAndDevelop(
+                                        meta = packet.meta,
+                                        recipe = captureRecipe,
+                                        outLrawPath = slot.mergedLrawFile.absolutePath,
+                                        outJpegPath = slot.developedFile.absolutePath,
+                                        outThumbPath = slot.thumbFile.absolutePath,
+                                        outNegThumbPath = slot.negThumbFile.absolutePath
+                                    )
+                                    devRes.onSuccess { out ->
+                                        val entry = LightTablePhoto(
+                                            id = id,
+                                            timestampMs = System.currentTimeMillis(),
+                                            rawPath = slot.mergedLrawFile.absolutePath,
+                                            metaPath = slot.metaFile.absolutePath,
+                                            developedPath = slot.developedFile.absolutePath,
+                                            thumbPath = slot.thumbFile.absolutePath,
+                                            negThumbPath = slot.negThumbFile.absolutePath,
+                                            recipe = captureRecipe,
+                                            lensLabel = packet.lensLabel,
+                                            sourceType = "PRORAW_BURST",
+                                            width = out.width,
+                                            height = out.height,
+                                            isDeveloping = false
+                                        )
+                                        photos = listOf(entry) + photos
+                                        repository.savePhotos(photos)
+
+                                        if (settings.autoSaveToGallery) {
+                                            repository.saveFileToGallery(
+                                                sourceFile = slot.developedFile,
+                                                displayName = "$id.jpg",
+                                                mimeType = "image/jpeg"
+                                            )
+                                        }
+                                        val brText = if (out.bracketFrames > 0) "+${out.bracketFrames}高光" else ""
+                                        Toast.makeText(
+                                            context,
+                                            "ProRAW ${out.normalFrames}${brText}帧融合显影完成",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }.onFailure { err ->
+                                        Toast.makeText(context, "ProRAW 融合显影失败: ${err.message}", Toast.LENGTH_LONG).show()
+                                    }
+                                    developingCount = (developingCount - 1).coerceAtLeast(0)
+                                }.onFailure { err ->
+                                    Toast.makeText(context, "连拍失败: ${err.message}", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        },
                         onRawCaptured = { rawRes ->
                             scope.launch {
                                 isCapturing = false
@@ -797,7 +874,8 @@ private fun Lumi400App(
                 cameraController.updateSettings(
                     highlightProtect = newSettings.highlightProtectionEv,
                     highResRaw = newSettings.preferHighResRaw,
-                    keepDng = newSettings.keepRawDng
+                    keepDng = newSettings.keepRawDng,
+                    burstMode = newSettings.proRawBurstMode
                 )
             },
             onDismiss = { showSettingsSheet = false }

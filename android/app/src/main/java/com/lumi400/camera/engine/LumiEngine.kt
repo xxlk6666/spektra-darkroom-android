@@ -85,6 +85,36 @@ object LumiEngine {
         format: String
     ): String
 
+    private external fun nativeBurstBegin(
+        width: Int,
+        height: Int,
+        cfaPattern: Int,
+        whiteLevel: Float
+    ): String
+
+    private external fun nativeBurstAddFrame(
+        rawBytes: ByteArray,
+        rowStride: Int,
+        exposureNs: Long,
+        iso: Int,
+        postRawBoost: Float,
+        blackLevel: FloatArray,
+        noiseS: Float,
+        noiseO: Float,
+        isBracket: Boolean
+    ): Int
+
+    private external fun nativeBurstAbort()
+
+    private external fun nativeBurstFinishAndDevelop(
+        metaJson: String,
+        recipeJson: String,
+        outLrawPath: String,
+        outJpegPath: String,
+        outThumbPath: String,
+        outNegThumbPath: String
+    ): String
+
     suspend fun ensureInitialized(context: Context): Result<String> = withContext(engineDispatcher) {
         if (!loadedLib) {
             return@withContext Result.failure(IllegalStateException("Native engine library missing"))
@@ -200,6 +230,86 @@ object LumiEngine {
         parseDimResult(
             nativeDevelopFileExport(inputPath, metaPath, rj, outputPath, format)
         )
+    }
+
+    /** Direct streaming burst intake called on Camera2's single background HandlerThread. */
+    fun burstBeginDirect(width: Int, height: Int, cfaPattern: Int, whiteLevel: Float): Boolean {
+        if (!initialized) return false
+        return nativeBurstBegin(width, height, cfaPattern, whiteLevel) == "OK"
+    }
+
+    fun burstAddFrameDirect(
+        rawBytes: ByteArray,
+        rowStride: Int,
+        exposureNs: Long,
+        iso: Int,
+        postRawBoost: Float,
+        blackLevel: FloatArray,
+        noiseS: Float,
+        noiseO: Float,
+        isBracket: Boolean
+    ): Int {
+        if (!initialized) return -1
+        return nativeBurstAddFrame(
+            rawBytes,
+            rowStride,
+            exposureNs,
+            iso,
+            postRawBoost,
+            blackLevel,
+            noiseS,
+            noiseO,
+            isBracket
+        )
+    }
+
+    fun burstAbortDirect() {
+        if (initialized) nativeBurstAbort()
+    }
+
+    data class BurstDevelopOutcome(
+        val width: Int,
+        val height: Int,
+        val normalFrames: Int,
+        val bracketFrames: Int
+    )
+
+    suspend fun burstFinishAndDevelop(
+        meta: RawCaptureMeta,
+        recipe: LumiRecipe,
+        outLrawPath: String,
+        outJpegPath: String,
+        outThumbPath: String,
+        outNegThumbPath: String
+    ): Result<BurstDevelopOutcome> = withContext(engineDispatcher) {
+        if (!initialized) return@withContext Result.failure(IllegalStateException("Engine not initialized"))
+        val mj = json.encodeToString(meta)
+        val rj = json.encodeToString(recipe)
+        val res = nativeBurstFinishAndDevelop(
+            mj,
+            rj,
+            outLrawPath,
+            outJpegPath,
+            outThumbPath,
+            outNegThumbPath
+        )
+        if (res.startsWith("OK:")) {
+            // Format: "OK:<w>x<h>:<n_norm>+<n_br>"
+            val body = res.removePrefix("OK:")
+            val parts = body.split(":")
+            val dims = parts.getOrNull(0)?.split("x").orEmpty()
+            val counts = parts.getOrNull(1)?.split("+").orEmpty()
+            Result.success(
+                BurstDevelopOutcome(
+                    width = dims.getOrNull(0)?.toIntOrNull() ?: 0,
+                    height = dims.getOrNull(1)?.toIntOrNull() ?: 0,
+                    normalFrames = counts.getOrNull(0)?.toIntOrNull() ?: 1,
+                    bracketFrames = counts.getOrNull(1)?.toIntOrNull() ?: 0
+                )
+            )
+        } else {
+            Result.failure(IllegalStateException(res.removePrefix("ERR:")))
+        }
     }
 
     private fun parseDimResult(res: String): Result<Pair<Int, Int>> {

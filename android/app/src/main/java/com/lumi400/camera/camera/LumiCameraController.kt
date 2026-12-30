@@ -21,6 +21,8 @@ import android.view.Surface
 import androidx.exifinterface.media.ExifInterface
 import com.lumi400.camera.engine.CameraLensInfo
 import com.lumi400.camera.engine.CameraTelemetry
+import com.lumi400.camera.engine.LumiEngine
+import com.lumi400.camera.engine.ProRawBurstMode
 import com.lumi400.camera.engine.RawCaptureMeta
 import java.io.File
 import java.io.FileOutputStream
@@ -35,17 +37,28 @@ data class CapturedRawPacket(
     val lensLabel: String
 )
 
+data class CapturedBurstPacket(
+    val receivedFrames: Int,
+    val bracketFrames: Int,
+    val meta: RawCaptureMeta,
+    val dngFile: File?,
+    val lensLabel: String
+)
+
 data class CapturedJpegPacket(
     val jpegFile: File,
     val lensLabel: String
 )
 
+private data class BurstRequestTag(val isBracket: Boolean)
+
 /**
- * Pure Camera2 RAW capture controller tuned for OPPO Find X8 (Android 16):
- * - Requests `STATISTICS_LENS_SHADING_MAP_MODE = ON` for corner shading/color correction
- * - Captures unbaked 16-bit Bayer `RAW_SENSOR` directly, bypassing vendor HDR/sharpening
- * - Pairs `Image` and `TotalCaptureResult` by `SENSOR_TIMESTAMP` and writes standard DNG
- *   via Android `DngCreator` alongside full `RawCaptureMeta` for our Rust spectral engine.
+ * Pure Camera2 RAW & ProRAW Multi-Frame Burst capture controller tuned for OPPO Find X8:
+ * - Adaptive 5 / 8 / 12 frame `RAW_SENSOR` bursts (4/7/11 normal frames + 1 `-2 EV` linear
+ *   highlight bracket frame) streamed directly into Rust native memory (zero JVM OOM!)
+ * - Extracts factory-calibrated `SENSOR_NOISE_PROFILE`, `STATISTICS_LENS_SHADING_CORRECTION_MAP`,
+ *   `CONTROL_POST_RAW_SENSITIVITY_BOOST`, and dual-illuminant DNG matrices
+ * - Includes timeout recovery so a dropped HAL frame never freezes the shutter.
  */
 class LumiCameraController(
     private val context: Context,
@@ -71,22 +84,45 @@ class LumiCameraController(
     private var activeRawCapture = false
     private var highlightProtectionEv = false
     private var preferHighResRaw = false
+    private var proRawBurstMode: ProRawBurstMode = ProRawBurstMode.AUTO
     private var currentWbMode: String = "auto"
     private var currentDigitalZoom: Float = 1.0f
-    private var pendingDisplayZoomLabel: String = "1x"
+    private var keepDngOnDisk = true
+
+    // Live measured telemetry used to adapt ProRAW burst length & lock manual burst exposure
+    @Volatile
+    private var lastMeasuredExposureNs: Long = 10_000_000L
+    @Volatile
+    private var lastMeasuredIso: Int = 200
+    @Volatile
+    private var lastMeasuredPostRawBoost: Int = 100
+    private var lastTelemetryMs = 0L
 
     private val captureLock = Any()
+
+    // Single-frame state
     private var pendingRawCallback: ((Result<CapturedRawPacket>) -> Unit)? = null
     private var pendingJpegCallback: ((Result<CapturedJpegPacket>) -> Unit)? = null
     private var pendingDngTargetFile: File? = null
     private var pendingJpegTargetFile: File? = null
     private var pendingDeviceRotationDeg = 0
-    private var keepDngOnDisk = true
-
-    // Timestamp-keyed pairing between ImageReader frame and TotalCaptureResult
+    private var pendingDisplayZoomLabel: String = "1x"
     private var stagedRawImage: Image? = null
     private var stagedCaptureResult: TotalCaptureResult? = null
-    private var lastTelemetryMs = 0L
+
+    // Streaming ProRAW multi-frame burst state
+    private var burstActive = false
+    private var burstTargetTotal = 0
+    private var burstReceivedTotal = 0
+    private var burstReceivedBrackets = 0
+    private var burstSessionInitialized = false
+    private var burstRefMeta: RawCaptureMeta? = null
+    private var burstSavedDng: File? = null
+    private var burstCallback: ((Result<CapturedBurstPacket>) -> Unit)? = null
+    private var burstProgressCallback: ((Int, Int) -> Unit)? = null
+    private val burstImagesByTs = HashMap<Long, Image>()
+    private val burstResultsByTs = HashMap<Long, Pair<TotalCaptureResult, Boolean>>()
+    private var burstTimeoutRunnable: Runnable? = null
 
     fun startBackgroundThread() {
         if (bgThread != null) return
@@ -104,11 +140,17 @@ class LumiCameraController(
         bgHandler = null
     }
 
-    fun updateSettings(highlightProtect: Boolean, highResRaw: Boolean, keepDng: Boolean) {
+    fun updateSettings(
+        highlightProtect: Boolean,
+        highResRaw: Boolean,
+        keepDng: Boolean,
+        burstMode: ProRawBurstMode
+    ) {
         val rawSizeChanged = preferHighResRaw != highResRaw
         highlightProtectionEv = highlightProtect
         preferHighResRaw = highResRaw
         keepDngOnDisk = keepDng
+        proRawBurstMode = burstMode
         if (rawSizeChanged && currentLens != null && surfaceTexture != null) {
             openLens(currentLens!!, surfaceTexture!!)
         } else {
@@ -124,6 +166,28 @@ class LumiCameraController(
 
     fun setDigitalZoom(cropZoom: Float) {
         currentDigitalZoom = cropZoom.coerceIn(1f, 10f)
+    }
+
+    private fun computeAdaptiveBurstPlan(): Pair<Int, Boolean> {
+        if (!activeRawCapture || proRawBurstMode == ProRawBurstMode.SINGLE) {
+            return 1 to false
+        }
+        // High-res 50MP RAW frames are ~100MB each: cap to 4+1 frames to keep RAM & speed snappy
+        if (preferHighResRaw) {
+            return 4 to true
+        }
+        return when (proRawBurstMode) {
+            ProRawBurstMode.SINGLE -> 1 to false
+            ProRawBurstMode.MAX_12 -> 11 to true
+            ProRawBurstMode.AUTO -> {
+                val effIso = (lastMeasuredIso * (lastMeasuredPostRawBoost / 100f)).roundToInt()
+                when {
+                    effIso <= 160 -> 4 to true   // Bright daylight: 4 normal + 1 -2EV = 5 frames
+                    effIso <= 500 -> 7 to true   // Indoor / cloudy: 7 normal + 1 -2EV = 8 frames
+                    else -> 11 to true           // Dim / night: 11 normal + 1 -2EV = 12 frames
+                }
+            }
+        }
     }
 
     private fun camera2AwbModeFor(wbMode: String): Int = when (wbMode) {
@@ -186,7 +250,6 @@ class LumiCameraController(
             return
         }
 
-        // Choose crisp 4:3 preview size (~1440x1080 or 1600x1200)
         val previewSizes = map.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
         val chosenPreview = pickPreviewSize(previewSizes)
         texture.setDefaultBufferSize(chosenPreview.width, chosenPreview.height)
@@ -195,7 +258,6 @@ class LumiCameraController(
         val pSurface = Surface(texture)
         previewSurface = pSurface
 
-        // Choose RAW_SENSOR or fallback JPEG output
         val rawSizes = map.getOutputSizes(ImageFormat.RAW_SENSOR)?.toList().orEmpty()
         val chosenRaw = if (lens.supportsRaw) {
             FindX8CameraProber.pickBestRawSize(rawSizes, preferHighResRaw)
@@ -203,9 +265,10 @@ class LumiCameraController(
             null
         }
 
+        // maxImages = 6 gives plenty of ring-buffer headroom while streaming 12-frame ProRAW bursts!
         val reader = if (chosenRaw != null) {
             activeRawCapture = true
-            ImageReader.newInstance(chosenRaw.width, chosenRaw.height, ImageFormat.RAW_SENSOR, 2)
+            ImageReader.newInstance(chosenRaw.width, chosenRaw.height, ImageFormat.RAW_SENSOR, 6)
         } else {
             activeRawCapture = false
             val w = lens.jpegWidth.coerceAtLeast(1600)
@@ -214,12 +277,20 @@ class LumiCameraController(
         }
 
         reader.setOnImageAvailableListener({ ir ->
-            val img = ir.acquireLatestImage() ?: return@setOnImageAvailableListener
+            val img = ir.acquireNextImage() ?: return@setOnImageAvailableListener
             if (activeRawCapture) {
                 synchronized(captureLock) {
-                    stagedRawImage?.close()
-                    stagedRawImage = img
-                    tryCompleteRawCaptureLocked()
+                    if (burstActive) {
+                        val ts = img.timestamp
+                        burstImagesByTs[ts] = img
+                        drainMatchedBurstFramesLocked()
+                    } else if (pendingRawCallback != null) {
+                        stagedRawImage?.close()
+                        stagedRawImage = img
+                        tryCompleteRawCaptureLocked()
+                    } else {
+                        img.close()
+                    }
                 }
             } else {
                 handleJpegImage(img)
@@ -294,12 +365,17 @@ class LumiCameraController(
             request: CaptureRequest,
             result: TotalCaptureResult
         ) {
+            val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
+            val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+            val boost = result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100
+            if (expNs > 0L) lastMeasuredExposureNs = expNs
+            if (iso > 0) lastMeasuredIso = iso
+            if (boost > 0) lastMeasuredPostRawBoost = boost
+
             val now = System.currentTimeMillis()
             if (now - lastTelemetryMs < 180L) return
             lastTelemetryMs = now
 
-            val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
-            val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
             val shutterStr = when {
                 expNs <= 0L -> "--"
                 expNs >= 1_000_000_000L -> "${"%.1f".format(expNs / 1e9)}s"
@@ -307,18 +383,19 @@ class LumiCameraController(
             }
             val isoStr = if (iso > 0) "ISO $iso" else "ISO --"
             val aeState = result.get(CaptureResult.CONTROL_AE_STATE)
+            val (nNorm, hasBr) = computeAdaptiveBurstPlan()
             onTelemetry(
                 CameraTelemetry(
                     shutterLabel = shutterStr,
                     isoLabel = isoStr,
                     isRawActive = activeRawCapture,
-                    aeLocked = aeState == CaptureResult.CONTROL_AE_STATE_LOCKED
+                    aeLocked = aeState == CaptureResult.CONTROL_AE_STATE_LOCKED,
+                    estimatedBurstFrames = nNorm + if (hasBr) 1 else 0
                 )
             )
         }
     }
 
-    /** Tap-to-focus and meter at normalized view coordinates (0..1, 0..1). */
     fun focusAt(normX: Float, normY: Float) {
         val camera = cameraDevice ?: return
         val session = captureSession ?: return
@@ -326,7 +403,6 @@ class LumiCameraController(
         val chars = currentCharacteristics ?: return
         val activeRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
 
-        // Map portrait view coords (normX, normY) through active digital zoom into landscape sensor array
         val z = currentDigitalZoom.coerceIn(1f, 10f)
         val effX = (0.5f + (normX.coerceIn(0f, 1f) - 0.5f) / z).coerceIn(0f, 1f)
         val effY = (0.5f + (normY.coerceIn(0f, 1f) - 0.5f) / z).coerceIn(0f, 1f)
@@ -361,8 +437,370 @@ class LumiCameraController(
         }
     }
 
-    /** Capture pure linear `RAW_SENSOR` (or fallback JPEG if secondary lens restricts RAW). */
-    fun captureStill(
+    /**
+     * Unified shutter entry point:
+     * - If `activeRawCapture && proRawBurstMode != SINGLE`: captures adaptive 5 / 8 / 12 frame
+     *   ProRAW burst (normal frames + `-2 EV` linear highlight bracket) via `captureBurst`!
+     * - Otherwise: captures single-frame `RAW_SENSOR` (or low-sharpening fallback JPEG).
+     */
+    fun capturePhoto(
+        dngTargetFile: File,
+        jpegFallbackTargetFile: File,
+        deviceOrientationDeg: Int,
+        displayZoomLabel: String,
+        onBurstProgress: (Int, Int) -> Unit,
+        onBurstCaptured: (Result<CapturedBurstPacket>) -> Unit,
+        onRawCaptured: (Result<CapturedRawPacket>) -> Unit,
+        onJpegCaptured: (Result<CapturedJpegPacket>) -> Unit
+    ) {
+        val (nNorm, includeBracket) = computeAdaptiveBurstPlan()
+        if (activeRawCapture && nNorm > 1) {
+            captureProRawBurst(
+                normalCount = nNorm,
+                includeBracket = includeBracket,
+                dngTargetFile = dngTargetFile,
+                deviceOrientationDeg = deviceOrientationDeg,
+                displayZoomLabel = displayZoomLabel,
+                onProgress = onBurstProgress,
+                onCompleted = onBurstCaptured
+            )
+        } else {
+            captureSingleStill(
+                dngTargetFile = dngTargetFile,
+                jpegFallbackTargetFile = jpegFallbackTargetFile,
+                deviceOrientationDeg = deviceOrientationDeg,
+                displayZoomLabel = displayZoomLabel,
+                onRawCaptured = onRawCaptured,
+                onJpegCaptured = onJpegCaptured
+            )
+        }
+    }
+
+    private fun captureProRawBurst(
+        normalCount: Int,
+        includeBracket: Boolean,
+        dngTargetFile: File,
+        deviceOrientationDeg: Int,
+        displayZoomLabel: String,
+        onProgress: (Int, Int) -> Unit,
+        onCompleted: (Result<CapturedBurstPacket>) -> Unit
+    ) {
+        val camera = cameraDevice
+        val session = captureSession
+        val reader = imageReader
+        val chars = currentCharacteristics
+        val handler = bgHandler
+        if (camera == null || session == null || reader == null || chars == null || handler == null) {
+            onCompleted(Result.failure(IllegalStateException("相机尚未就绪")))
+            return
+        }
+
+        val totalFrames = normalCount + if (includeBracket) 1 else 0
+        synchronized(captureLock) {
+            clearBurstBuffersLocked()
+            burstActive = true
+            burstTargetTotal = totalFrames
+            burstReceivedTotal = 0
+            burstReceivedBrackets = 0
+            burstSessionInitialized = false
+            burstRefMeta = null
+            burstSavedDng = null
+            burstCallback = onCompleted
+            burstProgressCallback = onProgress
+            pendingDngTargetFile = dngTargetFile
+            pendingDeviceRotationDeg = deviceOrientationDeg
+            pendingDisplayZoomLabel = displayZoomLabel
+        }
+        onProgress(0, totalFrames)
+
+        try {
+            val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+            val supportsManual =
+                caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
+            val expRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+            val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+            val aeRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+
+            val useManual = supportsManual && expRange != null && isoRange != null &&
+                lastMeasuredExposureNs > 0L && lastMeasuredIso > 0
+
+            val requests = mutableListOf<CaptureRequest>()
+
+            if (useManual && expRange != null && isoRange != null) {
+                // Fold preview post-RAW boost into sensor ISO cleanly up to hardware ISO ceiling
+                val boostedIso = (lastMeasuredIso * (lastMeasuredPostRawBoost / 100f)).roundToInt()
+                    .coerceIn(isoRange.lower, isoRange.upper)
+                // Cap per-frame shutter at 1/12s (83ms) so handheld 12-frame burst stays crisp & <1s!
+                val baseExp = lastMeasuredExposureNs.coerceIn(expRange.lower, minOf(expRange.upper, 83_000_000L))
+                val bracketExp = (baseExp / 4L).coerceIn(expRange.lower, baseExp)
+
+                fun buildManualReq(expNs: Long, isoVal: Int, isBracket: Boolean): CaptureRequest {
+                    return camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                        addTarget(reader.surface)
+                        setTag(BurstRequestTag(isBracket))
+                        set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                        set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                        set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
+                        set(CaptureRequest.SENSOR_SENSITIVITY, isoVal)
+                        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                        set(CaptureRequest.CONTROL_AWB_MODE, camera2AwbModeFor(currentWbMode))
+                        set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+                        set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+                        set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
+                        set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_FAST)
+                        applyOpticalStabilization(this, chars)
+                    }.build()
+                }
+
+                repeat(normalCount) {
+                    requests.add(buildManualReq(baseExp, boostedIso, isBracket = false))
+                }
+                if (includeBracket && bracketExp < baseExp) {
+                    requests.add(buildManualReq(bracketExp, boostedIso, isBracket = true))
+                }
+            } else {
+                // Fallback AE-locked burst when manual sensor control isn't exposed
+                repeat(normalCount) {
+                    requests.add(
+                        camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                            addTarget(reader.surface)
+                            setTag(BurstRequestTag(false))
+                            set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                            set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                            set(CaptureRequest.CONTROL_AE_LOCK, true)
+                            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                            set(CaptureRequest.CONTROL_AWB_MODE, camera2AwbModeFor(currentWbMode))
+                            set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+                            set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+                            set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
+                            applyOpticalStabilization(this, chars)
+                        }.build()
+                    )
+                }
+                if (includeBracket && aeRange != null) {
+                    requests.add(
+                        camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                            addTarget(reader.surface)
+                            setTag(BurstRequestTag(true))
+                            set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                            set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                            set(CaptureRequest.CONTROL_AE_LOCK, false)
+                            set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, aeRange.lower)
+                            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                            set(CaptureRequest.CONTROL_AWB_MODE, camera2AwbModeFor(currentWbMode))
+                            set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+                            set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+                            set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
+                            applyOpticalStabilization(this, chars)
+                        }.build()
+                    )
+                }
+            }
+
+            synchronized(captureLock) {
+                burstTargetTotal = requests.size
+            }
+
+            // Safety timeout (3.0s): if OPPO HAL drops 1 frame of a 12-frame burst, merge whatever arrived!
+            val timeoutRun = Runnable {
+                synchronized(captureLock) {
+                    if (burstActive) {
+                        Log.w(tag, "Burst timeout reached ($burstReceivedTotal / $burstTargetTotal frames); completing cleanly")
+                        finishBurstLocked()
+                    }
+                }
+            }
+            burstTimeoutRunnable = timeoutRun
+            handler.postDelayed(timeoutRun, 3000L)
+
+            session.captureBurst(
+                requests,
+                object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        s: CameraCaptureSession,
+                        r: CaptureRequest,
+                        result: TotalCaptureResult
+                    ) {
+                        val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+                        val isBracket = (r.tag as? BurstRequestTag)?.isBracket ?: false
+                        synchronized(captureLock) {
+                            if (!burstActive) return
+                            burstResultsByTs[ts] = result to isBracket
+                            drainMatchedBurstFramesLocked()
+                        }
+                    }
+
+                    override fun onCaptureFailed(
+                        s: CameraCaptureSession,
+                        r: CaptureRequest,
+                        failure: CaptureFailure
+                    ) {
+                        synchronized(captureLock) {
+                            if (!burstActive) return
+                            burstTargetTotal = (burstTargetTotal - 1).coerceAtLeast(1)
+                            if (burstReceivedTotal >= burstTargetTotal) {
+                                finishBurstLocked()
+                            }
+                        }
+                    }
+                },
+                handler
+            )
+        } catch (t: Throwable) {
+            Log.e(tag, "captureProRawBurst failed", t)
+            synchronized(captureLock) {
+                burstActive = false
+                clearBurstBuffersLocked()
+                LumiEngine.burstAbortDirect()
+            }
+            onCompleted(Result.failure(t))
+        }
+    }
+
+    private fun drainMatchedBurstFramesLocked() {
+        val chars = currentCharacteristics ?: return
+        val matchedTimestamps = burstImagesByTs.keys.filter { it in burstResultsByTs.keys }
+        for (ts in matchedTimestamps) {
+            val img = burstImagesByTs.remove(ts) ?: continue
+            val pair = burstResultsByTs.remove(ts)
+            if (pair == null) {
+                img.close()
+                continue
+            }
+            val (result, isBracket) = pair
+
+            try {
+                val plane = img.planes[0]
+                val buf = plane.buffer
+                val rawBytes = ByteArray(buf.remaining())
+                buf.get(rawBytes)
+                val w = img.width
+                val h = img.height
+                val rowStride = plane.rowStride
+
+                val cfa = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: 0
+                val dynWl = result.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL)
+                val staticWl = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)
+                val whiteLevel = (dynWl ?: staticWl ?: 1023).toFloat()
+
+                if (!burstSessionInitialized) {
+                    val ok = LumiEngine.burstBeginDirect(w, h, cfa, whiteLevel)
+                    if (!ok) {
+                        img.close()
+                        continue
+                    }
+                    burstSessionInitialized = true
+                }
+
+                // Extract per-frame black level & factory noise profile (S, O)
+                val blackArr = extractBlackLevelArray(chars, result)
+                val noisePairs = result.get(CaptureResult.SENSOR_NOISE_PROFILE)
+                var noiseS = 0f
+                var noiseO = 0f
+                if (noisePairs != null && noisePairs.isNotEmpty()) {
+                    noiseS = noisePairs.map { it.first.toFloat() }.average().toFloat().coerceAtLeast(0f)
+                    noiseO = noisePairs.map { it.second.toFloat() }.average().toFloat().coerceAtLeast(0f)
+                }
+
+                val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: lastMeasuredExposureNs
+                val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: lastMeasuredIso
+                val postBoost = (result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100).toFloat()
+
+                // Save standard reference DNG + full RawCaptureMeta from the first normal-exposure frame
+                if (!isBracket && burstRefMeta == null) {
+                    val uprightRot = computeUprightRotation(chars, pendingDeviceRotationDeg)
+                    burstRefMeta = extractRawCaptureMeta(chars, result, w, h, rowStride, uprightRot)
+                    val dngTarget = pendingDngTargetFile
+                    if (keepDngOnDisk && dngTarget != null) {
+                        runCatching {
+                            dngTarget.parentFile?.mkdirs()
+                            buf.rewind()
+                            DngCreator(chars, result).use { creator ->
+                                creator.setOrientation(rotationToExifOrientation(uprightRot))
+                                FileOutputStream(dngTarget).use { fos ->
+                                    creator.writeImage(fos, img)
+                                }
+                            }
+                            burstSavedDng = dngTarget
+                        }.onFailure {
+                            Log.w(tag, "Reference DngCreator save failed during burst", it)
+                        }
+                    }
+                }
+
+                // Stream raw pixels straight into Rust native memory & close Image IMMEDIATELY!
+                img.close()
+                val added = LumiEngine.burstAddFrameDirect(
+                    rawBytes = rawBytes,
+                    rowStride = rowStride,
+                    exposureNs = expNs,
+                    iso = iso,
+                    postRawBoost = postBoost,
+                    blackLevel = blackArr,
+                    noiseS = noiseS,
+                    noiseO = noiseO,
+                    isBracket = isBracket
+                )
+                if (added > 0) {
+                    burstReceivedTotal += 1
+                    if (isBracket) burstReceivedBrackets += 1
+                    burstProgressCallback?.invoke(burstReceivedTotal, burstTargetTotal)
+                }
+            } catch (t: Throwable) {
+                Log.e(tag, "Error ingesting burst frame", t)
+                runCatching { img.close() }
+            }
+        }
+
+        if (burstActive && burstReceivedTotal >= burstTargetTotal) {
+            finishBurstLocked()
+        }
+    }
+
+    private fun finishBurstLocked() {
+        burstTimeoutRunnable?.let { bgHandler?.removeCallbacks(it) }
+        burstTimeoutRunnable = null
+        burstActive = false
+        clearBurstBuffersLocked()
+
+        val cb = burstCallback
+        val meta = burstRefMeta
+        val received = burstReceivedTotal
+        val brackets = burstReceivedBrackets
+        val dng = burstSavedDng
+        val lensLabel = pendingDisplayZoomLabel.ifEmpty { currentLens?.label ?: "1x" }
+
+        burstCallback = null
+        burstProgressCallback = null
+        burstRefMeta = null
+        burstSavedDng = null
+
+        if (cb == null) return
+        if (received <= 0 || meta == null) {
+            LumiEngine.burstAbortDirect()
+            cb(Result.failure(IllegalStateException("ProRAW 连拍未能采集到有效帧")))
+        } else {
+            cb(
+                Result.success(
+                    CapturedBurstPacket(
+                        receivedFrames = received,
+                        bracketFrames = brackets,
+                        meta = meta,
+                        dngFile = dng,
+                        lensLabel = lensLabel
+                    )
+                )
+            )
+        }
+    }
+
+    private fun clearBurstBuffersLocked() {
+        burstImagesByTs.values.forEach { runCatching { it.close() } }
+        burstImagesByTs.clear()
+        burstResultsByTs.clear()
+    }
+
+    private fun captureSingleStill(
         dngTargetFile: File,
         jpegFallbackTargetFile: File,
         deviceOrientationDeg: Int,
@@ -395,26 +833,18 @@ class LumiCameraController(
             val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                 addTarget(reader.surface)
                 set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                set(
-                    CaptureRequest.CONTROL_AF_MODE,
-                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-                )
+                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                 set(CaptureRequest.CONTROL_AWB_MODE, camera2AwbModeFor(currentWbMode))
-                set(
-                    CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
-                    CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON
-                )
+                set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
                 applyOpticalStabilization(this, chars)
                 applyHighlightHeadroomAe(this, chars)
 
                 if (activeRawCapture) {
-                    // Disable vendor ISP sharpening/NR/post-processing on RAW capture request
                     set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
                     set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
                     set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_FAST)
                 } else {
-                    // For non-RAW fallback lens: ask HAL for minimal sharpening/noise smoothing
                     set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
                     set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL)
                     set(CaptureRequest.JPEG_QUALITY, 96.toByte())
@@ -455,7 +885,7 @@ class LumiCameraController(
                 bgHandler
             )
         } catch (t: Throwable) {
-            Log.e(tag, "captureStill failed", t)
+            Log.e(tag, "captureSingleStill failed", t)
             onRawCaptured(Result.failure(t))
         }
     }
@@ -484,12 +914,10 @@ class LumiCameraController(
             val height = img.height
             val uprightRot = computeUprightRotation(chars, devRot)
 
-            // Save standard Adobe-spec DNG via Android DngCreator (while Image is open!)
             var savedDng: File? = null
             if (keepDngOnDisk && dngTarget != null) {
                 runCatching {
                     dngTarget.parentFile?.mkdirs()
-                    // Rewind plane buffer for DngCreator!
                     buf.rewind()
                     DngCreator(chars, result).use { creator ->
                         creator.setOrientation(rotationToExifOrientation(uprightRot))
@@ -539,6 +967,23 @@ class LumiCameraController(
         }
     }
 
+    private fun extractBlackLevelArray(
+        chars: CameraCharacteristics,
+        result: TotalCaptureResult
+    ): FloatArray {
+        val dynBl = result.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
+        if (dynBl != null && dynBl.size >= 4) {
+            return floatArrayOf(dynBl[0], dynBl[1], dynBl[2], dynBl[3])
+        }
+        val pat = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
+        if (pat != null) {
+            val arr = IntArray(4)
+            pat.copyTo(arr, 0)
+            return floatArrayOf(arr[0].toFloat(), arr[1].toFloat(), arr[2].toFloat(), arr[3].toFloat())
+        }
+        return floatArrayOf(64f, 64f, 64f, 64f)
+    }
+
     private fun extractRawCaptureMeta(
         chars: CameraCharacteristics,
         result: TotalCaptureResult,
@@ -548,27 +993,12 @@ class LumiCameraController(
         uprightRot: Int
     ): RawCaptureMeta {
         val cfa = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: 0
-
-        // Per-pixel dynamic black level (preferred) or static 2x2 BlackLevelPattern
-        val dynBl = result.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)
-        val blackLevel = if (dynBl != null && dynBl.size >= 4) {
-            listOf(dynBl[0], dynBl[1], dynBl[2], dynBl[3])
-        } else {
-            val pat = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
-            val arr = IntArray(4)
-            if (pat != null) {
-                pat.copyTo(arr, 0)
-                arr.map { it.toFloat() }
-            } else {
-                listOf(64f, 64f, 64f, 64f)
-            }
-        }
+        val blackLevel = extractBlackLevelArray(chars, result).toList()
 
         val dynWl = result.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL)
         val staticWl = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)
         val whiteLevel = (dynWl ?: staticWl ?: 1023).toFloat()
 
-        // Lens Shading Map (critical for OPPO Find X8 corner illumination & color accuracy!)
         val shadingMap = result.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP)
         var shCols = 0
         var shRows = 0
@@ -581,7 +1011,6 @@ class LumiCameraController(
             shGains = gains.toList()
         }
 
-        // DNG Dual-Illuminant Calibration Matrices (row-major guaranteed via copyElements)
         val cm1 = transformToRowMajorFloats(chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1))
         val cm2 = transformToRowMajorFloats(chars.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2))
         val cal1 = transformToRowMajorFloats(chars.get(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM1))
@@ -592,7 +1021,6 @@ class LumiCameraController(
         val illum1 = chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1) ?: 17
         val illum2 = chars.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2)?.toInt() ?: 21
 
-        // Neutral color point (AsShotNeutral)
         val neutralRats = result.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)
         val neutralPoint = if (neutralRats != null && neutralRats.size >= 3) {
             listOf(
@@ -609,11 +1037,9 @@ class LumiCameraController(
             }
         }
 
-        // Restore Android Camera2 post-RAW digital sensitivity boost (100 = 1.0x, 200 = +1 EV, etc.)
-        val postRawBoost = (result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100).toFloat()
+        val postRawBoost = (result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100)
+            .toFloat()
             .coerceIn(50f, 1600f)
-
-        // Compensate gently if highlight-protection AE (-0.33 EV) was explicitly enabled
         val baselineScale = if (highlightProtectionEv) 1.25f else 1.0f
 
         return RawCaptureMeta(
@@ -699,6 +1125,18 @@ class LumiCameraController(
     }
 
     fun closeCamera() {
+        synchronized(captureLock) {
+            burstTimeoutRunnable?.let { bgHandler?.removeCallbacks(it) }
+            burstTimeoutRunnable = null
+            if (burstActive) {
+                burstActive = false
+                clearBurstBuffersLocked()
+                LumiEngine.burstAbortDirect()
+            }
+            stagedRawImage?.close()
+            stagedRawImage = null
+            stagedCaptureResult = null
+        }
         runCatching { captureSession?.close() }
         captureSession = null
         runCatching { cameraDevice?.close() }
@@ -707,10 +1145,5 @@ class LumiCameraController(
         imageReader = null
         runCatching { previewSurface?.release() }
         previewSurface = null
-        synchronized(captureLock) {
-            stagedRawImage?.close()
-            stagedRawImage = null
-            stagedCaptureResult = null
-        }
     }
 }

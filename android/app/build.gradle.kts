@@ -13,8 +13,8 @@ android {
         applicationId = "com.lumi400.camera"
         minSdk = 29
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.3.0-findx8"
+        versionCode = 4
+        versionName = "0.4.0-findx8"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

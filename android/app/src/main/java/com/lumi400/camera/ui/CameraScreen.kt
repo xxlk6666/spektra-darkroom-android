@@ -64,6 +64,7 @@ fun CameraScreen(
     settings: AppSettings,
     latestPhoto: LightTablePhoto?,
     isCapturing: Boolean,
+    burstProgress: Pair<Int, Int>?,
     isDevelopingCount: Int,
     shutterFlashTick: Int,
     lutBytes: ByteArray?,
@@ -71,6 +72,7 @@ fun CameraScreen(
     previewBufferSize: Pair<Int, Int>,
     onSurfaceTextureReady: (SurfaceTexture) -> Unit,
     onZoomChange: (Float) -> Unit,
+    onCycleBurstMode: () -> Unit,
     onRecipeChange: (LumiRecipe) -> Unit,
     onSelectPreset: (FilmPreset) -> Unit,
     onFocusAt: (Float, Float) -> Unit,
@@ -192,33 +194,54 @@ fun CameraScreen(
                 )
             }
 
-            // Live Camera2 Telemetry Readout
+            // Live Camera2 Telemetry + Clickable ProRAW Burst Mode Badge
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
+                val isProRawOn = telemetry.isRawActive && settings.proRawBurstMode != ProRawBurstMode.SINGLE
+                val modeBadgeText = when {
+                    !telemetry.isRawActive -> "STD"
+                    settings.proRawBurstMode == ProRawBurstMode.SINGLE -> "RAW 1帧"
+                    settings.proRawBurstMode == ProRawBurstMode.MAX_12 -> "ProRAW 12"
+                    else -> "ProRAW ${telemetry.estimatedBurstFrames}"
+                }
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
+                        .clip(RoundedCornerShape(5.dp))
                         .background(
-                            if (telemetry.isRawActive) LumiColors.WarmAmber.copy(alpha = 0.16f)
-                            else LumiColors.Anodized
+                            if (isProRawOn) LumiColors.WarmAmber.copy(alpha = 0.22f)
+                            else if (telemetry.isRawActive) LumiColors.Anodized
+                            else LumiColors.Charcoal
                         )
-                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                        .border(
+                            1.dp,
+                            if (isProRawOn) LumiColors.WarmAmber.copy(alpha = 0.65f) else LumiColors.Hairline,
+                            RoundedCornerShape(5.dp)
+                        )
+                        .clickable(enabled = telemetry.isRawActive) {
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            onCycleBurstMode()
+                        }
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
                     Text(
-                        text = if (telemetry.isRawActive) "RAW" else "STD",
-                        color = if (telemetry.isRawActive) LumiColors.WarmAmber else LumiColors.MutedSand,
+                        text = modeBadgeText,
+                        color = if (isProRawOn) LumiColors.WarmAmber else LumiColors.MutedSand,
                         fontSize = 9.sp,
                         fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
                 Text(
                     text = "${telemetry.shutterLabel} · ${telemetry.isoLabel}",
                     color = LumiColors.MutedSand,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
 
@@ -390,8 +413,32 @@ fun CameraScreen(
                 )
             }
 
-            // Developing Status Pill
-            if (isDevelopingCount > 0) {
+            // Burst Capture / Background Developing Status Pill
+            if (burstProgress != null) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 10.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(LumiColors.Obsidian.copy(alpha = 0.86f))
+                        .border(1.dp, LumiColors.WarmAmber, RoundedCornerShape(20.dp))
+                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(12.dp),
+                        color = LumiColors.WarmAmber,
+                        strokeWidth = 1.8.dp
+                    )
+                    Text(
+                        text = "ProRAW 连拍 ${burstProgress.first}/${burstProgress.second} · 请稳持",
+                        color = LumiColors.WarmAmber,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            } else if (isDevelopingCount > 0) {
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
@@ -409,7 +456,7 @@ fun CameraScreen(
                         strokeWidth = 1.6.dp
                     )
                     Text(
-                        text = "暗房显影中 ($isDevelopingCount)",
+                        text = "ProRAW 融合显影中 ($isDevelopingCount)",
                         color = LumiColors.PaperIvory,
                         fontSize = 11.sp
                     )

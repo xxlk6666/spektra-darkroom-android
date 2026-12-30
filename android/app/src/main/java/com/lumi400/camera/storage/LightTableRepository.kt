@@ -29,6 +29,7 @@ class LightTableRepository(private val context: Context) {
         return PhotoSlotPaths(
             dir = dir,
             rawFile = File(dir, "negative.dng"),
+            mergedLrawFile = File(dir, "proraw_merged.lraw"),
             fallbackJpegFile = File(dir, "source.jpg"),
             metaFile = File(dir, "capture.meta.json"),
             developedFile = File(dir, "print.jpg"),
@@ -243,6 +244,7 @@ class LightTableRepository(private val context: Context) {
 data class PhotoSlotPaths(
     val dir: File,
     val rawFile: File,
+    val mergedLrawFile: File,
     val fallbackJpegFile: File,
     val metaFile: File,
     val developedFile: File,

@@ -1239,6 +1239,7 @@ name = "lumi-engine"
 version = "0.1.0"
 dependencies = [
  "android_logger",
+ "half",
  "image",
  "jni",
  "log",

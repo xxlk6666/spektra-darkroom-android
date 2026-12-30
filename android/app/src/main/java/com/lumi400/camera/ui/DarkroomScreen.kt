@@ -118,9 +118,13 @@ fun DarkroomScreen(
                         softWrap = false
                     )
                     Text(
-                        text = if (photo.sourceType.contains("DNG") || photo.sourceType.contains("RAW"))
-                            "无损 DNG 底片 · ${photo.lensLabel}"
-                        else "照片底片 · ${photo.lensLabel}",
+                        text = when {
+                            photo.sourceType == "PRORAW_BURST" -> "ProRAW 多帧高动态底片 · ${photo.lensLabel}"
+                            photo.sourceType == "MASTER_DNG" -> "OPPO 大师 DNG · ${photo.lensLabel}"
+                            photo.sourceType.contains("DNG") || photo.sourceType.contains("RAW") ->
+                                "无损 DNG 底片 · ${photo.lensLabel}"
+                            else -> "照片底片 · ${photo.lensLabel}"
+                        },
                         color = LumiColors.WarmAmber,
                         fontSize = 10.sp,
                         maxLines = 1,

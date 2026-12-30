@@ -115,8 +115,20 @@ data class CameraTelemetry(
     val shutterLabel: String = "--",
     val isoLabel: String = "ISO --",
     val isRawActive: Boolean = true,
-    val aeLocked: Boolean = false
+    val aeLocked: Boolean = false,
+    val estimatedBurstFrames: Int = 8
 )
+
+enum class ProRawBurstMode(val code: String, val shortLabel: String, val desc: String) {
+    AUTO("auto", "ProRAW", "智能 5~12 帧 + 高光融合"),
+    MAX_12("max12", "12帧", "极净 11+1 帧融合"),
+    SINGLE("single", "单帧", "单帧极速抓拍");
+
+    fun next(): ProRawBurstMode {
+        val all = entries
+        return all[(ordinal + 1) % all.size]
+    }
+}
 
 data class AppSettings(
     val showGrid: Boolean = true,
@@ -124,7 +136,8 @@ data class AppSettings(
     val autoSaveToGallery: Boolean = true,
     val highlightProtectionEv: Boolean = false,
     val preferHighResRaw: Boolean = false,
-    val autoSyncMasterDng: Boolean = true
+    val autoSyncMasterDng: Boolean = true,
+    val proRawBurstMode: ProRawBurstMode = ProRawBurstMode.AUTO
 )
 
 enum class DialMode(

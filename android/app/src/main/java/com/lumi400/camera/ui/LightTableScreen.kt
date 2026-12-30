@@ -421,8 +421,13 @@ private fun LightTableFrameCard(
             }
 
             if (photo.sourceType.contains("RAW") || photo.sourceType.contains("DNG")) {
+                val badge = when (photo.sourceType) {
+                    "PRORAW_BURST" -> "ProRAW"
+                    "MASTER_DNG" -> "大师DNG"
+                    else -> "DNG"
+                }
                 Text(
-                    text = if (photo.sourceType == "MASTER_DNG") "大师DNG" else "DNG",
+                    text = badge,
                     color = LumiColors.WarmAmber,
                     fontSize = 8.sp,
                     fontFamily = FontFamily.Monospace,

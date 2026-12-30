@@ -1,3 +1,4 @@
+pub mod burst_merge;
 pub mod processor;
 pub mod raw_pipeline;
 pub mod recipe;
@@ -5,8 +6,8 @@ pub mod recipe;
 use std::path::Path;
 
 use jni::JNIEnv;
-use jni::objects::{JByteArray, JClass, JString};
-use jni::sys::{jbyteArray, jint, jstring};
+use jni::objects::{JByteArray, JClass, JFloatArray, JString};
+use jni::sys::{jboolean, jbyteArray, jfloat, jint, jlong, jstring};
 
 use crate::raw_pipeline::RawCaptureMeta;
 use crate::recipe::{LumiRecipe, curated_presets};
@@ -264,6 +265,119 @@ pub extern "system" fn Java_com_lumi400_camera_engine_LumiEngine_nativeDevelopFi
         Ok(Ok(ok)) => to_jstring(&mut env, &ok),
         Ok(Err(err)) => to_jstring(&mut env, &format!("ERR:{err}")),
         Err(_) => to_jstring(&mut env, "ERR:nativeDevelopFileExport panicked"),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lumi400_camera_engine_LumiEngine_nativeBurstBegin<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    width: jint,
+    height: jint,
+    cfa_pattern: jint,
+    white_level: jfloat,
+) -> jstring {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        processor::burst_begin(
+            width.max(8) as u32,
+            height.max(8) as u32,
+            cfa_pattern.max(0) as u32,
+            white_level,
+        )
+    }));
+    match res {
+        Ok(Ok(())) => to_jstring(&mut env, "OK"),
+        Ok(Err(err)) => to_jstring(&mut env, &format!("ERR:{err}")),
+        Err(_) => to_jstring(&mut env, "ERR:nativeBurstBegin panicked"),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lumi400_camera_engine_LumiEngine_nativeBurstAddFrame<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    raw_bytes: JByteArray<'local>,
+    row_stride: jint,
+    exposure_ns: jlong,
+    iso: jint,
+    post_raw_boost: jfloat,
+    black_level: JFloatArray<'local>,
+    noise_s: jfloat,
+    noise_o: jfloat,
+    is_bracket: jboolean,
+) -> jint {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let bytes = env
+            .convert_byte_array(&raw_bytes)
+            .map_err(|e| format!("convert burst raw: {e}"))?;
+        let mut bl = [64.0f32; 4];
+        let _ = env.get_float_array_region(&black_level, 0, &mut bl);
+        processor::burst_add_frame(
+            &bytes,
+            row_stride.max(0) as u32,
+            exposure_ns,
+            iso,
+            post_raw_boost,
+            bl,
+            noise_s,
+            noise_o,
+            is_bracket != 0,
+        )
+    }));
+    match res {
+        Ok(Ok(count)) => count as jint,
+        _ => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lumi400_camera_engine_LumiEngine_nativeBurstAbort<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) {
+    processor::burst_abort();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_lumi400_camera_engine_LumiEngine_nativeBurstFinishAndDevelop<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    meta_json: JString<'local>,
+    recipe_json: JString<'local>,
+    out_lraw_path: JString<'local>,
+    out_jpeg_path: JString<'local>,
+    out_thumb_path: JString<'local>,
+    out_neg_thumb_path: JString<'local>,
+) -> jstring {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mj = get_str(&mut env, &meta_json)?;
+        let rj = get_str(&mut env, &recipe_json)?;
+        let out_lraw = get_str(&mut env, &out_lraw_path)?;
+        let out_jpg = get_str(&mut env, &out_jpeg_path)?;
+        let out_th = get_str(&mut env, &out_thumb_path)?;
+        let out_neg = get_str(&mut env, &out_neg_thumb_path)?;
+
+        let meta: RawCaptureMeta =
+            serde_json::from_str(&mj).map_err(|e| format!("parse burst meta: {e}"))?;
+        let recipe: LumiRecipe =
+            serde_json::from_str(&rj).map_err(|e| format!("parse burst recipe: {e}"))?;
+
+        let (w, h, n_norm, n_br) = processor::burst_finish_and_develop(
+            &meta,
+            &recipe,
+            Path::new(&out_lraw),
+            Path::new(&out_jpg),
+            Path::new(&out_th),
+            Path::new(&out_neg),
+        )?;
+        Ok::<String, String>(format!("OK:{w}x{h}:{n_norm}+{n_br}"))
+    }));
+    match res {
+        Ok(Ok(ok)) => to_jstring(&mut env, &ok),
+        Ok(Err(err)) => to_jstring(&mut env, &format!("ERR:{err}")),
+        Err(_) => to_jstring(&mut env, "ERR:nativeBurstFinishAndDevelop panicked"),
     }
 }
 
