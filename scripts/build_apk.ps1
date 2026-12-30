@@ -58,6 +58,6 @@ Set-Location (Join-Path $repoRoot "android")
 gradle assembleRelease --no-daemon
 if ($LASTEXITCODE -ne 0) { throw "Gradle build failed" }
 
-$outApk = Join-Path $repoRoot "Lumi400-FindX8-v4.1-arm64.apk"
+$outApk = Join-Path $repoRoot "Lumi400-FindX8-v5.0-arm64.apk"
 Copy-Item (Join-Path $repoRoot "android\app\build\outputs\apk\release\app-release.apk") $outApk -Force
 Get-Item $outApk | Select-Object FullName, @{N='MB';E={[math]::Round($_.Length/1MB,2)}}

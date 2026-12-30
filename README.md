@@ -10,7 +10,7 @@
 
 ## 下载安装（Releases）
 
-前往本仓库 **[Releases](https://github.com/xxlk6666/spektra-darkroom-android/releases)** 下载最新版 `Lumi400-FindX8-v4.1-arm64.apk` 直接安装（要求 Android 10+ / `arm64-v8a`）。
+前往本仓库 **[Releases](https://github.com/xxlk6666/spektra-darkroom-android/releases)** 下载最新版 `Lumi400-FindX8-v5.0-arm64.apk` 直接安装（要求 Android 10+ / `arm64-v8a`）。
 
 ---
 
@@ -22,12 +22,12 @@
 - **OPPO 原生大师模式伴侣工作流（推荐画质上限）**
   - 一键拉起 OPPO 原生相机大师模式拍无风格化 `RAW / RAW MAX`（`.dng`），切回本 App 或在观片台点 **「同步 DNG」** 自动抓取新拍底片、自动按 EXIF 方向转正、矩阵测光并按当前胶卷配方显影。
   - 支持在系统相册或文件管理器中直接 **「分享 → Lumi 400」** 一秒进入暗房。
-- **内置 ProRAW 级纯线性多帧融合 Camera2 相机（Apple ProRAW / Google HDR+ 原理）**
-  - 按环境 ISO 自适应连拍 **5 / 8 / 12 帧**（4/7/11 帧正常曝光 + 1 帧 `-2 EV` 纯线性高光保护帧），直接流式写入 Rust 原生内存（零 JVM OOM）；
-  - 自动选最锐基准帧 + **三层金字塔块对齐**（保持 RGGB 拜耳相位）+ **16×16 2D-DCT 频域维纳融合**（读取 `SENSOR_NOISE_PROFILE` 实测噪声模型，暗部底噪压低 2.5～3 倍以上，移动物体自动降权零鬼影）+ **纯线性高光扩展**（将窗户/灯光恢复至 `0~4.0` 线性辐射度交给真实胶片曲线自然滚落，零手机假 HDR 光晕与锐化）；
-  - 归档为紧凑的半精度浮点 **`LUMIF16B` (`.lraw`)** 高动态融合底片，暗房重显影完整保留 12 帧降噪与高光余量，同时支持无损切换白平衡；
-  - 支持 **双指捏合连续变焦（0.6x ～ 10x）+ `0.6x / 1x / 2x / 3x / 6x` 快捷焦段** 与 **`AWB / 5500K 日光 / 6500K 阴天 / 3200K 钨丝`** 真胶片白平衡锁定；
-  - OpenGL ES 3.0 60fps 实时取景器，使用 `spektrafilm-rs` 实时烘焙的 3D LUT 实现所见即所得。
+- **Master Optical v0.5 内置 ProRAW 亚像素多帧融合与广色域光学管线**
+  - 按环境 ISO 自适应连拍 **5～13 帧**（4/7/11 帧正常曝光 + `-1.5 EV` / `-2.5 EV` 双档纯线性高光帧），自动补偿快门限速 ISO 防止暗光欠曝，流式写入 Rust 原生内存（零 JVM OOM）；
+  - **亚像素金字塔对齐（<0.1px）+ 3×3 光流中值滤波 + 手抖模糊帧自动剔除 + 抗振铃 Catmull-Rom 相位变换 + 16×16 2D-DCT 维纳降噪**（结合 `SENSOR_NOISE_PROFILE` 实测噪声模型，防鬼影且保留奈奎斯特极限细节），并恢复最高 **6.0× 线性高光辐射度**；
+  - **单像素热噪点消除 + 边缘方向自适应去马赛克（Hamilton-Adams / RCD 色差插值 + 伪色消除）+ ProPhoto RGB (D50) 全链路广色域标定 + 2 尺度空洞双边降噪 + 紫边/绿边消除 + 线性光 Richardson-Lucy 光学 PSF 反卷积 + 无光晕暗房双边对数加光/减光**；
+  - 完整激活相纸 **`PrintCurvesMorph` 反差形变曲线**与**双子层银盐颗粒**，归档为紧凑的半精度浮点 **`LUMIF16B` (`.lraw`)** 高动态底片，输出 98% 高保真 JPEG（写入真实相机 EXIF）与 16-bit TIFF；
+  - 支持 **双指捏合连续变焦（0.6x ～ 10x）+ `0.6x / 1x / 2x / 3x / 6x` 快捷焦段**、**`AWB / 5500K / 6500K / 3200K`** 真胶片白平衡锁定与 **25³ 实时 3D LUT** 60fps OpenGL ES 3.0 取景器。
 - **机械单拨盘与暗房观片台（Light Table）**
   - 底部单拨盘支持带震动刻度反馈调节：**曝光 EV / 色温 WB / 色调 Tint / 高光 / 肤色 / 光晕 / 颗粒**（双击归零）。
   - 内置 11 组真实实测胶卷与相纸组合：Kodak Portra 400（默认配 `kodak_portra_endura` 柔和人像相纸）、Portra 160 / 800、Gold 200、Ultramax 400、Fujifilm Pro 400H / Superia 400、电影卷 Vision3 250D / 500T（配 Kodak 2383 电影拷贝纸）、Tri-X 400 黑白。

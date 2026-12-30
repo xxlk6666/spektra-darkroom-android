@@ -14,9 +14,11 @@ use crate::burst_merge::{
 };
 use crate::raw_pipeline::{
     RawCaptureMeta, develop_camera2_raw, develop_normalized_bayer, downscale_if_needed,
-    load_file_to_linear_srgb, srgb_to_linear_f32,
+    load_file_to_linear_prophoto, srgb_to_linear_f32,
 };
-use crate::recipe::{LumiRecipe, apply_pre_film_adjustments, to_runtime_params};
+use crate::recipe::{
+    LumiRecipe, apply_optical_hdr_dodge_burn, apply_pre_film_adjustments, to_runtime_params,
+};
 
 #[derive(Clone, PartialEq, Eq)]
 struct PipelineKey {
@@ -59,7 +61,12 @@ fn burst_slot() -> &'static Mutex<Option<BurstSession>> {
     BURST.get_or_init(|| Mutex::new(None))
 }
 
-pub fn burst_begin(width: u32, height: u32, cfa_pattern: u32, white_level: f32) -> Result<(), String> {
+pub fn burst_begin(
+    width: u32,
+    height: u32,
+    cfa_pattern: u32,
+    white_level: f32,
+) -> Result<(), String> {
     let mut guard = burst_slot().lock().map_err(|_| "burst lock poisoned")?;
     *guard = Some(BurstSession::new(
         width as usize,
@@ -103,9 +110,9 @@ pub fn burst_abort() {
     }
 }
 
-/// Merge all streamed frames via ProRAW 2D-DCT Wiener temporal merge + `-2 EV` linear HDR
-/// bracket recovery, archive the merged half-float Bayer negative (`out_lraw_path`), and
-/// immediately develop through `spektrafilm-rs` into JPEG + positive/negative thumbnails.
+/// Merge all streamed frames via sub-pixel ProRAW 2D-DCT Wiener temporal merge + multi-bracket
+/// pure linear HDR highlight recovery, archive the merged half-float Bayer negative (`out_lraw_path`),
+/// persist updated burst headroom metadata beside it, and develop through `spektrafilm-rs` in ProPhoto RGB!
 #[allow(clippy::too_many_arguments)]
 pub fn burst_finish_and_develop(
     meta: &RawCaptureMeta,
@@ -125,7 +132,7 @@ pub fn burst_finish_and_develop(
     let n_bracket = merged.merged_bracket_count;
     let is_hdr = n_bracket > 0 || n_normal >= 3;
 
-    // Archive un-shaded merged linear f16 Bayer (preserves >1.0 HDR highlights + all 12-frame denoise!)
+    // Archive un-shaded merged linear f16 Bayer (preserves 6.0x+ HDR highlights + 12-frame denoise!)
     save_merged_f16_bayer(
         out_lraw_path,
         &merged.bayer,
@@ -133,10 +140,21 @@ pub fn burst_finish_and_develop(
         merged.height as u32,
     )?;
 
-    // Apply Find X8 LensShadingMap before demosaic & color calibration
     let mut eff_meta = meta.clone();
     eff_meta.width = merged.width as u32;
     eff_meta.height = merged.height as u32;
+    eff_meta.merged_frames = n_normal as u32;
+    eff_meta.hdr_headroom = merged.max_hdr_scale.max(if n_bracket > 0 { 4.0 } else { 1.0 });
+
+    // Persist enriched burst metadata alongside `.lraw` so Darkroom re-develop knows exact HDR headroom & frame count!
+    if let Some(dir) = out_lraw_path.parent() {
+        let sidecar = dir.join("capture.meta.json");
+        if let Ok(json_str) = serde_json::to_string(&eff_meta) {
+            let _ = std::fs::write(&sidecar, json_str);
+        }
+    }
+
+    // Apply Find X8 LensShadingMap before edge-directed demosaic & ProPhoto color calibration
     apply_lens_shading_to_norm_bayer(&mut merged.bayer, &eff_meta);
 
     let has_cm = eff_meta.color_matrix1.len() >= 9;
@@ -155,8 +173,6 @@ pub fn burst_finish_and_develop(
 }
 
 /// Initialize the spectral film engine with the extracted `spektrafilm` data directory.
-/// Automatically selects Vulkan (`wgpu`) on OPPO Find X8's Immortalis-G925 GPU with
-/// panic-safe fallback to multi-core Rayon CPU.
 pub fn init_engine(data_dir: &Path) -> Result<String, String> {
     if !data_dir.join("profiles").exists() {
         return Err(format!(
@@ -172,9 +188,9 @@ pub fn init_engine(data_dir: &Path) -> Result<String, String> {
                     "{} ({})",
                     b.name(),
                     if b.is_gpu() {
-                        "GPU 硬件加速"
+                        "GPU 硬件加速 · ProPhoto 广色域"
                     } else {
-                        "CPU 多核引擎"
+                        "CPU 多核引擎 · ProPhoto 广色域"
                     }
                 );
                 (b, info)
@@ -220,7 +236,6 @@ fn build_or_get_pipeline(
         &ctx.pipeline_cache
     };
 
-    // Fast path: check cached pipeline first (reuses calibrated TC LUT + neutral filters in 0ms)
     if let Ok(guard) = cache_mutex.lock() {
         if let Some(cached) = guard.as_ref() {
             let is_pos = cached.pipeline.film.is_positive();
@@ -299,7 +314,7 @@ fn run_pipeline_safe(ctx: &EngineContext, pipeline: &Pipeline, img: ImageBuf) ->
     }
 }
 
-/// Generate an RGBA8 3D LUT (`size * size * size * 4` bytes, R fastest, G middle, B slowest)
+/// Generate a high-precision RGBA8 3D LUT (e.g. `25x25x25` = 15,625 nodes)
 /// directly from `spektrafilm-rs` for real-time 60fps OpenGL ES Camera2 viewfinder preview.
 pub fn generate_preview_lut(recipe: &LumiRecipe, size: u32) -> Result<Vec<u8>, String> {
     let s = size.clamp(9, 33) as usize;
@@ -308,8 +323,6 @@ pub fn generate_preview_lut(recipe: &LumiRecipe, size: u32) -> Result<Vec<u8>, S
 
     let pipeline = build_or_get_pipeline(ctx, recipe, true)?;
 
-    // Pack all s^3 sRGB lattice samples into a single (s*s) x s ImageBuf so the entire
-    // 3D LUT runs through spektrafilm in one vectorized/GPU pass (~10-20ms).
     let mut data = vec![from_f32(0.0); s * s * s * 3];
     let denom = (s - 1) as f32;
     for bi in 0..s {
@@ -319,7 +332,6 @@ pub fn generate_preview_lut(recipe: &LumiRecipe, size: u32) -> Result<Vec<u8>, S
                 let r_srgb = ri as f32 / denom;
                 let g_srgb = gi as f32 / denom;
                 let b_srgb = bi as f32 / denom;
-                // Avoid exact 0.0 singularity in log10 while keeping deep blacks accurate
                 data[idx] = from_f32(srgb_to_linear_f32(r_srgb).max(1e-5));
                 data[idx + 1] = from_f32(srgb_to_linear_f32(g_srgb).max(1e-5));
                 data[idx + 2] = from_f32(srgb_to_linear_f32(b_srgb).max(1e-5));
@@ -328,11 +340,9 @@ pub fn generate_preview_lut(recipe: &LumiRecipe, size: u32) -> Result<Vec<u8>, S
     }
 
     let mut lut_img = ImageBuf::from_data((s * s) as u32, s as u32, data);
-    // Live Camera2 viewfinder already locks hardware AWB mode (Daylight/Cloudy/Tungsten),
-    // so only apply the fine dial WB/Tint offset in the 3D LUT (no double WB shift!).
-    apply_pre_film_adjustments(&mut lut_img, recipe, true);
+    // Live viewfinder texture is sRGB (not ProPhoto) and Camera2 already locked AWB preset
+    apply_pre_film_adjustments(&mut lut_img, recipe, true, false);
 
-    // Run on CPU for tiny 4913-pixel grid (avoids Vulkan dispatch overhead for small cubes!)
     let cpu = spektrafilm_gpu::cpu_backend::CpuBackend;
     let out = pipeline.process(lut_img, &cpu);
 
@@ -346,10 +356,7 @@ pub fn generate_preview_lut(recipe: &LumiRecipe, size: u32) -> Result<Vec<u8>, S
     Ok(rgba)
 }
 
-/// Develop a freshly captured Camera2 `RAW_SENSOR` frame directly into:
-/// - Full-resolution finished JPEG (`out_jpeg_path`)
-/// - Light Table thumbnail JPEG (`out_thumb_path`, max 640px)
-/// - Authentic orange-base negative thumbnail JPEG (`out_neg_thumb_path`, max 480px)
+/// Develop a freshly captured single-frame Camera2 `RAW_SENSOR` image in ProPhoto RGB.
 pub fn develop_raw_capture(
     raw_bytes: &[u8],
     meta: &RawCaptureMeta,
@@ -370,7 +377,7 @@ pub fn develop_raw_capture(
     )
 }
 
-/// Develop an already-saved file (DNG / RAW / JPG) into the full Light Table asset bundle.
+/// Develop an already-saved file (`.lraw` / `.dng` / `.jpg` / `.png`) into the full Light Table bundle.
 pub fn develop_file_to_bundle(
     input_path: &Path,
     meta_path: Option<&Path>,
@@ -379,7 +386,7 @@ pub fn develop_file_to_bundle(
     out_thumb_path: &Path,
     out_neg_thumb_path: &Path,
 ) -> Result<(u32, u32), String> {
-    let (linear_full, used_native_wb) = load_file_to_linear_srgb(
+    let (linear_full, used_native_wb) = load_file_to_linear_prophoto(
         input_path,
         meta_path,
         &recipe.wb_mode,
@@ -404,44 +411,48 @@ fn develop_linear_and_save_bundle(
     out_thumb_path: &Path,
     out_neg_thumb_path: &Path,
 ) -> Result<(u32, u32), String> {
-    // Prepare negative thumbnail source BEFORE mutating linear_full
     let thumb_linear = downscale_if_needed(linear_full.clone(), 512);
 
     let mut adjusted_full = linear_full;
-    apply_pre_film_adjustments(&mut adjusted_full, recipe, used_native_wb);
+    if !recipe.scan_negative {
+        apply_optical_hdr_dodge_burn(&mut adjusted_full);
+    }
+    apply_pre_film_adjustments(&mut adjusted_full, recipe, used_native_wb, true);
 
     let mut adjusted_neg = thumb_linear;
-    apply_pre_film_adjustments(&mut adjusted_neg, recipe, used_native_wb);
+    apply_pre_film_adjustments(&mut adjusted_neg, recipe, used_native_wb, true);
 
     let guard = engine_slot().lock().map_err(|_| "engine lock poisoned")?;
     let ctx = guard.as_ref().ok_or("engine not initialized")?;
 
-    // 1. Develop full-resolution print
+    // 1. Develop full-resolution wide-gamut spectral film print
     let pipeline = build_or_get_pipeline(ctx, recipe, false)?;
     let developed = run_pipeline_safe(ctx, &pipeline, adjusted_full);
     let (w, h) = (developed.width, developed.height);
 
-    save_jpeg(&developed, out_jpeg_path, 95)?;
+    // Master 98% quality JPEG preserves fine silver halide grain & red halation cleanly!
+    save_jpeg(&developed, out_jpeg_path, 98)?;
 
-    // 2. Save Light Table positive thumbnail
-    let pos_thumb = downscale_if_needed(developed, 640);
-    save_jpeg(&pos_thumb, out_thumb_path, 88)?;
+    // 2. Save crisp Lanczos-2 Light Table positive thumbnail
+    let pos_thumb = downscale_if_needed(developed, 720);
+    save_jpeg(&pos_thumb, out_thumb_path, 92)?;
 
-    // 3. Develop authentic orange-base negative thumbnail for Lumi 400 Light Table / reveal
+    // 3. Develop authentic orange-base negative thumbnail for Light Table / reveal
     let mut neg_recipe = recipe.clone();
     neg_recipe.scan_negative = true;
     neg_recipe.halation_strength = 0.0;
     neg_recipe.grain_strength = 0.35;
     if let Ok(neg_pipeline) = build_or_get_pipeline(ctx, &neg_recipe, false) {
         let neg_img = run_pipeline_safe(ctx, &neg_pipeline, adjusted_neg);
-        let _ = save_jpeg(&neg_img, out_neg_thumb_path, 85);
+        let _ = save_jpeg(&neg_img, out_neg_thumb_path, 88);
     }
 
     Ok((w, h))
 }
 
-/// Interactive Darkroom preview: decodes + caches the linear DNG at `max_dim` (e.g. 1080px),
-/// applies recipe adjustments, runs `spektrafilm-rs`, and returns packed `[w(u32le), h(u32le), RGBA8...]`.
+/// Interactive Darkroom preview: decodes + caches the linear ProPhoto DNG/LRAW with full
+/// edge-directed demosaic + Lanczos-2 scaling at `max_dim` (e.g. 1440px), runs optical
+/// dodge/burn + `spektrafilm-rs`, and returns packed `[w(u32le), h(u32le), RGBA8...]`.
 pub fn develop_file_preview(
     input_path: &Path,
     meta_path: Option<&Path>,
@@ -449,7 +460,7 @@ pub fn develop_file_preview(
     max_dim: u32,
 ) -> Result<Vec<u8>, String> {
     let cache_key = format!(
-        "{}|{}|{}|{}|{:.2}",
+        "v5|{}|{}|{}|{}|{:.2}",
         input_path.display(),
         meta_path.map(|p| p.display().to_string()).unwrap_or_default(),
         max_dim,
@@ -460,7 +471,6 @@ pub fn develop_file_preview(
     let guard = engine_slot().lock().map_err(|_| "engine lock poisoned")?;
     let ctx = guard.as_ref().ok_or("engine not initialized")?;
 
-    // Check linear cache so tweaking any dial in Darkroom skips DNG decoding completely!
     let (linear_base, used_native_wb) = {
         let mut lcache = ctx
             .linear_cache
@@ -470,12 +480,13 @@ pub fn develop_file_preview(
             if entry.cache_key == cache_key {
                 (entry.image.clone(), entry.used_native_wb_lock)
             } else {
-                let (loaded, native_wb) = load_file_to_linear_srgb(
+                // Full edge-directed demosaic even for preview so Darkroom is razor-sharp!
+                let (loaded, native_wb) = load_file_to_linear_prophoto(
                     input_path,
                     meta_path,
                     &recipe.wb_mode,
                     recipe.crop_zoom,
-                    max_dim <= 1600,
+                    false,
                 )?;
                 let scaled = downscale_if_needed(loaded, max_dim);
                 *lcache = Some(CachedLinear {
@@ -486,12 +497,12 @@ pub fn develop_file_preview(
                 (scaled, native_wb)
             }
         } else {
-            let (loaded, native_wb) = load_file_to_linear_srgb(
+            let (loaded, native_wb) = load_file_to_linear_prophoto(
                 input_path,
                 meta_path,
                 &recipe.wb_mode,
                 recipe.crop_zoom,
-                max_dim <= 1600,
+                false,
             )?;
             let scaled = downscale_if_needed(loaded, max_dim);
             *lcache = Some(CachedLinear {
@@ -504,7 +515,10 @@ pub fn develop_file_preview(
     };
 
     let mut adjusted = linear_base;
-    apply_pre_film_adjustments(&mut adjusted, recipe, used_native_wb);
+    if !recipe.scan_negative {
+        apply_optical_hdr_dodge_burn(&mut adjusted);
+    }
+    apply_pre_film_adjustments(&mut adjusted, recipe, used_native_wb, true);
 
     let pipeline = build_or_get_pipeline(ctx, recipe, false)?;
     let developed = run_pipeline_safe(ctx, &pipeline, adjusted);
@@ -521,7 +535,7 @@ pub fn develop_file_preview(
     Ok(out)
 }
 
-/// Full-resolution non-destructive export to JPEG / PNG / 16-bit TIFF.
+/// Full-resolution non-destructive export to JPEG (98%) / PNG / 16-bit TIFF.
 pub fn develop_file_export(
     input_path: &Path,
     meta_path: Option<&Path>,
@@ -529,14 +543,17 @@ pub fn develop_file_export(
     output_path: &Path,
     format: &str,
 ) -> Result<(u32, u32), String> {
-    let (mut linear, used_native_wb) = load_file_to_linear_srgb(
+    let (mut linear, used_native_wb) = load_file_to_linear_prophoto(
         input_path,
         meta_path,
         &recipe.wb_mode,
         recipe.crop_zoom,
         false,
     )?;
-    apply_pre_film_adjustments(&mut linear, recipe, used_native_wb);
+    if !recipe.scan_negative {
+        apply_optical_hdr_dodge_burn(&mut linear);
+    }
+    apply_pre_film_adjustments(&mut linear, recipe, used_native_wb, true);
 
     let guard = engine_slot().lock().map_err(|_| "engine lock poisoned")?;
     let ctx = guard.as_ref().ok_or("engine not initialized")?;
@@ -548,7 +565,7 @@ pub fn develop_file_export(
     match format.to_ascii_lowercase().as_str() {
         "tiff" | "tif" | "tiff16" => save_tiff16(&developed, output_path)?,
         "png" => save_png(&developed, output_path)?,
-        _ => save_jpeg(&developed, output_path, 96)?,
+        _ => save_jpeg(&developed, output_path, 98)?,
     }
     Ok((w, h))
 }
@@ -562,7 +579,8 @@ fn save_jpeg(img: &ImageBuf, path: &Path, quality: u8) -> Result<(), String> {
         .par_iter()
         .map(|&v| (to_f32(v).clamp(0.0, 1.0) * 255.0).round() as u8)
         .collect();
-    let file = std::fs::File::create(path).map_err(|e| format!("create jpeg {}: {e}", path.display()))?;
+    let file =
+        std::fs::File::create(path).map_err(|e| format!("create jpeg {}: {e}", path.display()))?;
     let mut writer = std::io::BufWriter::new(file);
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, quality)
         .write_image(&data_u8, img.width, img.height, image::ExtendedColorType::Rgb8)

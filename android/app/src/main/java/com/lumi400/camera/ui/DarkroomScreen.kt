@@ -73,7 +73,7 @@ fun DarkroomScreen(
             inputPath = photo.rawPath,
             metaPath = photo.metaPath,
             recipe = effRecipe,
-            maxDim = 1080
+            maxDim = 1440
         )
         if (bmp != null) {
             previewBmp = bmp
@@ -369,8 +369,8 @@ fun DarkroomScreen(
                     fontFamily = FontFamily.Monospace
                 )
                 ExportOptionCard(
-                    title = "保存高清成片到相册（JPEG 96%）",
-                    subtitle = "同步更新观片台配方并写入 DCIM/Lumi400 相册",
+                    title = "保存高清成片到相册（JPEG 98%）",
+                    subtitle = "同步更新观片台配方并写入 DCIM/Lumi400 相册（保留细腻颗粒与光晕）",
                     onClick = {
                         showExportSheet = false
                         onSaveAndExport(photo, recipe, "jpeg")

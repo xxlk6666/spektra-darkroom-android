@@ -200,7 +200,7 @@ private fun Lumi400App(
     var surfaceTexture by remember { mutableStateOf<SurfaceTexture?>(null) }
 
     var lutBytes by remember { mutableStateOf<ByteArray?>(null) }
-    val lutSize = 17
+    val lutSize = 25
 
     var photos by remember { mutableStateOf<List<LightTablePhoto>>(emptyList()) }
     var activeDarkroomPhoto by remember { mutableStateOf<LightTablePhoto?>(null) }
@@ -585,6 +585,12 @@ private fun Lumi400App(
                                         outNegThumbPath = slot.negThumbFile.absolutePath
                                     )
                                     devRes.onSuccess { out ->
+                                        repository.stampExifMetadata(
+                                            jpegFile = slot.developedFile,
+                                            meta = packet.meta,
+                                            lens = selectedLens,
+                                            recipe = captureRecipe
+                                        )
                                         val entry = LightTablePhoto(
                                             id = id,
                                             timestampMs = System.currentTimeMillis(),
@@ -642,6 +648,12 @@ private fun Lumi400App(
                                         outNegThumbPath = slot.negThumbFile.absolutePath
                                     )
                                     devRes.onSuccess { dims ->
+                                        repository.stampExifMetadata(
+                                            jpegFile = slot.developedFile,
+                                            meta = packet.meta,
+                                            lens = selectedLens,
+                                            recipe = captureRecipe
+                                        )
                                         val entry = LightTablePhoto(
                                             id = id,
                                             timestampMs = System.currentTimeMillis(),

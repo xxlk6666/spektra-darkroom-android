@@ -7,9 +7,12 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import androidx.exifinterface.media.ExifInterface
+import com.lumi400.camera.engine.CameraLensInfo
 import com.lumi400.camera.engine.LightTablePhoto
 import com.lumi400.camera.engine.LumiEngine
 import com.lumi400.camera.engine.LumiRecipe
+import com.lumi400.camera.engine.RawCaptureMeta
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
@@ -77,6 +80,41 @@ class LightTableRepository(private val context: Context) {
             val sourceTag = if (ext == "dng") "IMPORTED_DNG" else "IMPORTED_IMG"
             dest to sourceTag
         }
+
+    /** Stamp real optical EXIF camera/lens/exposure/ISO & film stock metadata onto a developed JPEG. */
+    suspend fun stampExifMetadata(
+        jpegFile: File,
+        meta: RawCaptureMeta,
+        lens: CameraLensInfo?,
+        recipe: LumiRecipe
+    ) = withContext(Dispatchers.IO) {
+        if (!jpegFile.exists()) return@withContext
+        runCatching {
+            val exif = ExifInterface(jpegFile.absolutePath)
+            val nowStr = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date())
+            exif.setAttribute(ExifInterface.TAG_MAKE, Build.MANUFACTURER)
+            exif.setAttribute(ExifInterface.TAG_MODEL, Build.MODEL)
+            exif.setAttribute(ExifInterface.TAG_SOFTWARE, "Lumi 400 Master Optical v0.5 (${recipe.filmStock})")
+            exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, nowStr)
+            exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, nowStr)
+            exif.setAttribute(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, meta.iso.coerceAtLeast(25).toString())
+            val expSec = (meta.exposureNs.coerceAtLeast(1000L) / 1_000_000_000.0)
+            exif.setAttribute(ExifInterface.TAG_EXPOSURE_TIME, "%.6f".format(Locale.US, expSec))
+            if (lens != null) {
+                val fNum = (lens.focalLengthMm * 100f).toInt().coerceAtLeast(100)
+                exif.setAttribute(ExifInterface.TAG_FOCAL_LENGTH, "$fNum/100")
+                exif.setAttribute(
+                    ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM,
+                    (lens.equivalent35mm * meta.digitalZoom).toInt().coerceIn(10, 600).toString()
+                )
+            }
+            exif.setAttribute(
+                ExifInterface.TAG_IMAGE_DESCRIPTION,
+                "Film: ${recipe.filmStock} | Paper: ${recipe.paperStock} | ProPhoto Spectral Darkroom"
+            )
+            exif.saveAttributes()
+        }
+    }
 
     /** Save any developed image file (JPEG / PNG / 16-bit TIFF) to system Gallery under DCIM/Lumi400. */
     suspend fun saveFileToGallery(

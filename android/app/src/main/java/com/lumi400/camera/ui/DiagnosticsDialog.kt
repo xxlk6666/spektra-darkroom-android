@@ -88,7 +88,7 @@ fun DiagnosticsAndSettingsSheet(
                     fontWeight = FontWeight.Medium
                 )
                 Text(
-                    text = "学习 Apple ProRAW / HDR+：按光线自适应连拍 5～12 帧 + 1 帧 -2EV 纯线性高光融合，三层金字塔对齐 + 2D-DCT 维纳降噪防鬼影",
+                    text = "Master Optical v0.5：亚像素金字塔对齐（<0.1px）+ 剔除模糊帧 + 2D-DCT 维纳降噪 + 双档 -2.5EV 高光融合，经方向自适应去马赛克、ProPhoto 广色域与线性光学反卷积进入光谱暗房",
                     color = LumiColors.SubText,
                     fontSize = 11.sp,
                     lineHeight = 15.sp

@@ -73,7 +73,11 @@ data class RawCaptureMeta(
     val rotationDeg: Int = 90,
     val baselineExposureScale: Float = 1.0f,
     val postRawSensitivityBoost: Float = 100.0f,
-    val digitalZoom: Float = 1.0f
+    val digitalZoom: Float = 1.0f,
+    val iso: Int = 200,
+    val exposureNs: Long = 10_000_000L,
+    val mergedFrames: Int = 1,
+    val hdrHeadroom: Float = 1.0f
 )
 
 @Serializable

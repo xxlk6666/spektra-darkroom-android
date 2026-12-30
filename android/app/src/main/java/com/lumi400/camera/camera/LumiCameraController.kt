@@ -527,12 +527,17 @@ class LumiCameraController(
             val requests = mutableListOf<CaptureRequest>()
 
             if (useManual && expRange != null && isoRange != null) {
-                // Fold preview post-RAW boost into sensor ISO cleanly up to hardware ISO ceiling
-                val boostedIso = (lastMeasuredIso * (lastMeasuredPostRawBoost / 100f)).roundToInt()
-                    .coerceIn(isoRange.lower, isoRange.upper)
-                // Cap per-frame shutter at 1/12s (83ms) so handheld 12-frame burst stays crisp & <1s!
-                val baseExp = lastMeasuredExposureNs.coerceIn(expRange.lower, minOf(expRange.upper, 83_000_000L))
-                val bracketExp = (baseExp / 4L).coerceIn(expRange.lower, baseExp)
+                // Keep handheld frames razor-sharp (<= 1/20s in normal light, <= 1/15s with OIS in night)
+                // AND automatically compensate ISO upward whenever shutter is clamped so night shots NEVER underexpose!
+                val rawEffIso = (lastMeasuredIso * (lastMeasuredPostRawBoost / 100f)).coerceAtLeast(isoRange.lower.toFloat())
+                val maxHandheldNs = if (rawEffIso <= 450f) 45_000_000L else 66_000_000L
+                val baseExp = lastMeasuredExposureNs.coerceIn(expRange.lower, minOf(expRange.upper, maxHandheldNs))
+                val clampComp = (lastMeasuredExposureNs.toDouble() / baseExp.coerceAtLeast(1L).toDouble()).coerceIn(1.0, 4.0)
+                val compensatedIso = (rawEffIso * clampComp).roundToInt().coerceIn(isoRange.lower, isoRange.upper)
+
+                // Dual-bracket HDR: -1.5 EV (1/3 exp) bridge + -2.5 EV (1/6 exp) deep highlight recovery up to 6.0x!
+                val midBracketExp = (baseExp / 3L).coerceIn(expRange.lower, baseExp)
+                val deepBracketExp = (baseExp / 6L).coerceIn(expRange.lower, baseExp)
 
                 fun buildManualReq(expNs: Long, isoVal: Int, isBracket: Boolean): CaptureRequest {
                     return camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
@@ -553,10 +558,15 @@ class LumiCameraController(
                 }
 
                 repeat(normalCount) {
-                    requests.add(buildManualReq(baseExp, boostedIso, isBracket = false))
+                    requests.add(buildManualReq(baseExp, compensatedIso, isBracket = false))
                 }
-                if (includeBracket && bracketExp < baseExp) {
-                    requests.add(buildManualReq(bracketExp, boostedIso, isBracket = true))
+                if (includeBracket) {
+                    if (normalCount >= 7 && midBracketExp < baseExp && midBracketExp > deepBracketExp) {
+                        requests.add(buildManualReq(midBracketExp, compensatedIso, isBracket = true))
+                    }
+                    if (deepBracketExp < baseExp) {
+                        requests.add(buildManualReq(deepBracketExp, compensatedIso, isBracket = true))
+                    }
                 }
             } else {
                 // Fallback AE-locked burst when manual sensor control isn't exposed
@@ -1040,7 +1050,10 @@ class LumiCameraController(
         val postRawBoost = (result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100)
             .toFloat()
             .coerceIn(50f, 1600f)
-        val baselineScale = if (highlightProtectionEv) 1.25f else 1.0f
+        val measuredIso = (result.get(CaptureResult.SENSOR_SENSITIVITY) ?: lastMeasuredIso).coerceAtLeast(25)
+        val measuredExpNs = (result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: lastMeasuredExposureNs).coerceAtLeast(1_000L)
+        val aeMode = result.get(CaptureResult.CONTROL_AE_MODE) ?: CaptureResult.CONTROL_AE_MODE_ON
+        val baselineScale = if (highlightProtectionEv && aeMode != CaptureResult.CONTROL_AE_MODE_OFF) 1.25f else 1.0f
 
         return RawCaptureMeta(
             width = width,
@@ -1064,7 +1077,11 @@ class LumiCameraController(
             rotationDeg = uprightRot,
             baselineExposureScale = baselineScale,
             postRawSensitivityBoost = postRawBoost,
-            digitalZoom = currentDigitalZoom.coerceIn(1f, 10f)
+            digitalZoom = currentDigitalZoom.coerceIn(1f, 10f),
+            iso = measuredIso,
+            exposureNs = measuredExpNs,
+            mergedFrames = 1,
+            hdrHeadroom = 1.0f
         )
     }
 

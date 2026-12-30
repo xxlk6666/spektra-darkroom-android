@@ -456,5 +456,75 @@ mod tests {
         let img = spektrafilm_math::image::ImageBuf::new(400, 300);
         let cropped = raw_pipeline::crop_center_ratio(img, 2.0);
         assert_eq!((cropped.width, cropped.height), (200, 150));
+
+        // Verify 25x25x25 high-density viewfinder LUT & PrintCurvesMorph Highlights dial response!
+        let lut25 = processor::generate_preview_lut(&base, 25).expect("25^3 lut");
+        assert_eq!(lut25.len(), 25 * 25 * 25 * 4);
+
+        let mut hi_soft = base.clone();
+        hi_soft.highlights = -0.9;
+        let mut hi_crisp = base.clone();
+        hi_crisp.highlights = 0.9;
+        let lut_soft = processor::generate_preview_lut(&hi_soft, 17).expect("soft hi lut");
+        let lut_crisp = processor::generate_preview_lut(&hi_crisp, 17).expect("crisp hi lut");
+        // Sample upper highlight node (14,14,14) in 17^3 LUT
+        let hi_idx = ((14 * 17 + 14) * 17 + 14) * 4;
+        let soft_l = lut_soft[hi_idx] as i32 + lut_soft[hi_idx + 1] as i32 + lut_soft[hi_idx + 2] as i32;
+        let crisp_l = lut_crisp[hi_idx] as i32 + lut_crisp[hi_idx + 1] as i32 + lut_crisp[hi_idx + 2] as i32;
+        println!("PrintCurvesMorph Highlights response at node 14: soft={soft_l}, crisp={crisp_l}");
+        assert!(
+            crisp_l > soft_l + 15,
+            "Highlights dial must visibly morph highlight shoulder via PrintCurvesMorph: soft={soft_l}, crisp={crisp_l}"
+        );
+    }
+
+    #[test]
+    fn verify_halo_free_optical_dodge_burn_high_dr_and_normal_scene() {
+        use spektrafilm_math::precision::{from_f32, to_f32};
+
+        // 1. Normal-contrast scene (DR ~ 3 stops): must remain 100% UNCHANGED!
+        let w = 128usize;
+        let h = 96usize;
+        let mut normal_data = vec![from_f32(0.0); w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if x < w / 2 { 0.12 } else { 0.45 };
+                let o = (y * w + x) * 3;
+                normal_data[o] = from_f32(v);
+                normal_data[o + 1] = from_f32(v);
+                normal_data[o + 2] = from_f32(v);
+            }
+        }
+        let mut normal_img = spektrafilm_math::image::ImageBuf::from_data(w as u32, h as u32, normal_data.clone());
+        recipe::apply_optical_hdr_dodge_burn(&mut normal_img);
+        for (a, b) in normal_img.data.iter().zip(normal_data.iter()) {
+            assert!((to_f32(*a) - to_f32(*b)).abs() < 1e-6, "Normal scene must stay untouched");
+        }
+
+        // 2. Extreme 10-stop backlit indoor scene: dark room (0.012) + midtone (0.16) + bright ProRAW HDR window (4.5)!
+        let mut hdr_data = vec![from_f32(0.0); w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if x < 36 && y < 48 {
+                    4.5
+                } else if x >= 64 {
+                    0.012
+                } else {
+                    0.16
+                };
+                let o = (y * w + x) * 3;
+                hdr_data[o] = from_f32(v);
+                hdr_data[o + 1] = from_f32(v);
+                hdr_data[o + 2] = from_f32(v);
+            }
+        }
+        let mut hdr_img = spektrafilm_math::image::ImageBuf::from_data(w as u32, h as u32, hdr_data);
+        recipe::apply_optical_hdr_dodge_burn(&mut hdr_img);
+
+        let dark_after = to_f32(hdr_img.data[(60 * w + 100) * 3]);
+        let win_after = to_f32(hdr_img.data[(20 * w + 16) * 3]);
+        println!("Optical Dodge & Burn on 10-stop HDR scene: dark 0.012 -> {dark_after:.4}, window 4.50 -> {win_after:.3}");
+        assert!(dark_after > 0.015 && dark_after < 0.030, "Deep indoor shadow should lift organically");
+        assert!(win_after < 3.6 && win_after > 1.2, "Bright HDR window should burn smoothly into film shoulder");
     }
 }
