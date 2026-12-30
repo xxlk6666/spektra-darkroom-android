@@ -16,7 +16,9 @@ data class LumiRecipe(
     val scanNegative: Boolean = false,
     val autoExposure: Boolean = true,
     val wbMode: String = "auto",
-    val cropZoom: Float = 1.0f
+    val cropZoom: Float = 1.0f,
+    val mediumFormat: Boolean = true,
+    val displayP3: Boolean = true
 )
 
 enum class WbPreset(val code: String, val shortLabel: String, val fullLabel: String) {
@@ -77,7 +79,10 @@ data class RawCaptureMeta(
     val iso: Int = 200,
     val exposureNs: Long = 10_000_000L,
     val mergedFrames: Int = 1,
-    val hdrHeadroom: Float = 1.0f
+    val hdrHeadroom: Float = 1.0f,
+    val superResScale: Float = 1.0f,
+    val lensDistortion: List<Float> = emptyList(),
+    val lensIntrinsics: List<Float> = emptyList()
 )
 
 @Serializable
@@ -141,7 +146,9 @@ data class AppSettings(
     val highlightProtectionEv: Boolean = false,
     val preferHighResRaw: Boolean = false,
     val autoSyncMasterDng: Boolean = true,
-    val proRawBurstMode: ProRawBurstMode = ProRawBurstMode.AUTO
+    val proRawBurstMode: ProRawBurstMode = ProRawBurstMode.AUTO,
+    val displayP3: Boolean = true,
+    val mediumFormat: Boolean = true
 )
 
 enum class DialMode(

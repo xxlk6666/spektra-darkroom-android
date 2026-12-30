@@ -1,15 +1,12 @@
-//! Spectral Film Recipe & Master Darkroom Calibration (v0.5.0):
+//! Spectral Film Recipe & Master Darkroom Calibration (v0.6.0):
 //!
-//! 1. Full Wide-Gamut **ProPhoto RGB (D50)** scene-referred input into `spektrafilm-rs`
-//!    (Hanatos2025 spectral upsampling + ACES-RGC `xy` input gamut compression + CAM16-UCS
-//!    perceptual output gamut compression)
-//! 2. Halo-free Scene-Adaptive Optical Dodge & Burn (edge-preserving bilateral log2 illumination
-//!    compression that triggers ONLY on genuinely high-DR scenes > 7.2 stops or ProRAW >1.0 HDR
-//!    highlights — preserves 100% of local micro-contrast with zero artificial HDR halos!)
-//! 3. Real physical photographic paper contrast control via `PrintCurvesMorph`
-//!    (`gamma_factor`, `gamma_factor_fast`, `gamma_factor_slow`, `developer_exhaustion`)
-//! 4. Multi-sublayer silver halide emulsion (`n_sub_layers = 2`) & medium-format-inspired 42mm
-//!    dye-cloud fineness for lush, organic grain and silky highlights.
+//! 1. Full Wide-Gamut **ProPhoto RGB (D50)** input -> **Display P3 (D65)** wide-gamut output
+//!    with embedded ICC v2.4 profile (25% larger color volume than sRGB, matching iPhone Lumi 400!)
+//! 2. Halo-free Scene-Adaptive Optical Dodge & Burn (bilateral log2 illumination compression)
+//! 3. Real physical photographic paper contrast morph (`PrintCurvesMorph`) & positive slide scan support
+//! 4. Medium Format (`55mm` fine-grain) vs Classic 35mm (`35mm`) emulsion geometry selector
+//! 5. 17 real measured Kodak & Fujifilm stocks (including Ektar 100, IMAX Vision3 50D,
+//!    Portra 800+1 Push, Velvia 100, Provia 100F, and Eastman Double-X 5222!).
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -50,8 +47,8 @@ pub struct LumiRecipe {
     /// Show developed negative directly (orange mask for C-41 negatives)
     #[serde(default)]
     pub scan_negative: bool,
-    /// Matrix auto-exposure metering to anchor midtones cleanly (default ON, matching spektrafilm)
-    #[serde(default = "default_auto_exposure")]
+    /// Matrix auto-exposure metering to anchor midtones cleanly (default ON)
+    #[serde(default = "default_true")]
     pub auto_exposure: bool,
     /// White balance mode: "auto" (AWB), "daylight" (5500K), "cloudy" (6500K), "tungsten" (3200K)
     #[serde(default = "default_wb_mode")]
@@ -59,6 +56,12 @@ pub struct LumiRecipe {
     /// Optional center crop zoom ratio (>= 1.0) for non-RAW / fallback captures
     #[serde(default = "default_zoom_one")]
     pub crop_zoom: f32,
+    /// Medium Format 6x4.5/6x7 optical emulsion scale (`55mm`, finer grain & micro-acutance) vs 35mm
+    #[serde(default = "default_true")]
+    pub medium_format: bool,
+    /// Output wide-gamut Display P3 (with embedded ICC v2.4 profile) vs legacy sRGB
+    #[serde(default = "default_true")]
+    pub display_p3: bool,
 }
 
 fn default_wb_mode() -> String {
@@ -67,7 +70,6 @@ fn default_wb_mode() -> String {
 fn default_zoom_one() -> f32 {
     1.0
 }
-
 fn default_film() -> String {
     "kodak_portra_400".to_string()
 }
@@ -78,9 +80,9 @@ fn default_halation() -> f32 {
     0.75
 }
 fn default_grain() -> f32 {
-    0.65
+    0.60
 }
-fn default_auto_exposure() -> bool {
+fn default_true() -> bool {
     true
 }
 
@@ -97,9 +99,11 @@ impl Default for LumiRecipe {
             halation_strength: default_halation(),
             grain_strength: default_grain(),
             scan_negative: false,
-            auto_exposure: default_auto_exposure(),
+            auto_exposure: true,
             wb_mode: default_wb_mode(),
             crop_zoom: default_zoom_one(),
+            medium_format: true,
+            display_p3: true,
         }
     }
 }
@@ -130,7 +134,7 @@ pub fn curated_presets() -> Vec<FilmPreset> {
             paper_stock: "kodak_portra_endura".into(),
             accent_hex: "#E8A24A".into(),
             default_halation: 0.75,
-            default_grain: 0.60,
+            default_grain: 0.58,
             is_bw: false,
         },
         FilmPreset {
@@ -142,7 +146,7 @@ pub fn curated_presets() -> Vec<FilmPreset> {
             paper_stock: "kodak_endura_premier".into(),
             accent_hex: "#DF8B3C".into(),
             default_halation: 0.85,
-            default_grain: 0.65,
+            default_grain: 0.62,
             is_bw: false,
         },
         FilmPreset {
@@ -154,7 +158,7 @@ pub fn curated_presets() -> Vec<FilmPreset> {
             paper_stock: "kodak_portra_endura".into(),
             accent_hex: "#E6B88A".into(),
             default_halation: 0.55,
-            default_grain: 0.40,
+            default_grain: 0.38,
             is_bw: false,
         },
         FilmPreset {
@@ -166,7 +170,31 @@ pub fn curated_presets() -> Vec<FilmPreset> {
             paper_stock: "kodak_portra_endura".into(),
             accent_hex: "#D98448".into(),
             default_halation: 1.00,
-            default_grain: 0.80,
+            default_grain: 0.78,
+            is_bw: false,
+        },
+        FilmPreset {
+            id: "portra_800_p1".into(),
+            display_name: "Portra 800+1".into(),
+            subtitle: "迫冲一档 · 电影感夜景人像".into(),
+            iso_label: "1600".into(),
+            film_stock: "kodak_portra_800_push1".into(),
+            paper_stock: "kodak_portra_endura".into(),
+            accent_hex: "#D6773E".into(),
+            default_halation: 1.15,
+            default_grain: 0.88,
+            is_bw: false,
+        },
+        FilmPreset {
+            id: "ektar_100".into(),
+            display_name: "Ektar 100".into(),
+            subtitle: "极细微粒 · 浓郁风光负片".into(),
+            iso_label: "100".into(),
+            film_stock: "kodak_ektar_100".into(),
+            paper_stock: "kodak_endura_premier".into(),
+            accent_hex: "#E05A47".into(),
+            default_halation: 0.55,
+            default_grain: 0.30,
             is_bw: false,
         },
         FilmPreset {
@@ -178,7 +206,7 @@ pub fn curated_presets() -> Vec<FilmPreset> {
             paper_stock: "kodak_portra_endura".into(),
             accent_hex: "#F2B63D".into(),
             default_halation: 0.75,
-            default_grain: 0.65,
+            default_grain: 0.62,
             is_bw: false,
         },
         FilmPreset {
@@ -190,7 +218,7 @@ pub fn curated_presets() -> Vec<FilmPreset> {
             paper_stock: "kodak_endura_premier".into(),
             accent_hex: "#E36D4B".into(),
             default_halation: 0.85,
-            default_grain: 0.80,
+            default_grain: 0.78,
             is_bw: false,
         },
         FilmPreset {
@@ -202,7 +230,7 @@ pub fn curated_presets() -> Vec<FilmPreset> {
             paper_stock: "fujifilm_crystal_archive_typeii".into(),
             accent_hex: "#6DB89B".into(),
             default_halation: 0.65,
-            default_grain: 0.55,
+            default_grain: 0.52,
             is_bw: false,
         },
         FilmPreset {
@@ -214,7 +242,43 @@ pub fn curated_presets() -> Vec<FilmPreset> {
             paper_stock: "fujifilm_crystal_archive_typeii".into(),
             accent_hex: "#58A67D".into(),
             default_halation: 0.75,
-            default_grain: 0.75,
+            default_grain: 0.72,
+            is_bw: false,
+        },
+        FilmPreset {
+            id: "velvia_100".into(),
+            display_name: "Velvia 100".into(),
+            subtitle: "传奇风景反转片 · 极致艳丽".into(),
+            iso_label: "100".into(),
+            film_stock: "fujifilm_velvia_100".into(),
+            paper_stock: "fujifilm_velvia_100".into(),
+            accent_hex: "#D94A70".into(),
+            default_halation: 0.45,
+            default_grain: 0.32,
+            is_bw: false,
+        },
+        FilmPreset {
+            id: "provia_100f".into(),
+            display_name: "Provia 100F".into(),
+            subtitle: "中画幅纪实反转片 · 真实通透".into(),
+            iso_label: "100F".into(),
+            film_stock: "fujifilm_provia_100f".into(),
+            paper_stock: "fujifilm_provia_100f".into(),
+            accent_hex: "#5B9AD6".into(),
+            default_halation: 0.40,
+            default_grain: 0.30,
+            is_bw: false,
+        },
+        FilmPreset {
+            id: "vision3_50d".into(),
+            display_name: "Vision3 50D".into(),
+            subtitle: "IMAX 日光电影卷 · 极致解析力".into(),
+            iso_label: "50D".into(),
+            film_stock: "kodak_vision3_50d".into(),
+            paper_stock: "kodak_2383".into(),
+            accent_hex: "#E3B86B".into(),
+            default_halation: 0.95,
+            default_grain: 0.28,
             is_bw: false,
         },
         FilmPreset {
@@ -226,7 +290,7 @@ pub fn curated_presets() -> Vec<FilmPreset> {
             paper_stock: "kodak_2383".into(),
             accent_hex: "#C9965B".into(),
             default_halation: 1.20,
-            default_grain: 0.55,
+            default_grain: 0.52,
             is_bw: false,
         },
         FilmPreset {
@@ -238,8 +302,20 @@ pub fn curated_presets() -> Vec<FilmPreset> {
             paper_stock: "kodak_2383".into(),
             accent_hex: "#6D9BC3".into(),
             default_halation: 1.40,
-            default_grain: 0.75,
+            default_grain: 0.72,
             is_bw: false,
+        },
+        FilmPreset {
+            id: "doublex_5222".into(),
+            display_name: "Double-X".into(),
+            subtitle: "好莱坞 5222 黑白电影卷 · 2302".into(),
+            iso_label: "250".into(),
+            film_stock: "kodak_doublex".into(),
+            paper_stock: "kodak_2302".into(),
+            accent_hex: "#C9C6BE".into(),
+            default_halation: 0.55,
+            default_grain: 0.70,
+            is_bw: true,
         },
         FilmPreset {
             id: "trix_400".into(),
@@ -250,20 +326,13 @@ pub fn curated_presets() -> Vec<FilmPreset> {
             paper_stock: "kodak_2302".into(),
             accent_hex: "#B8B5AD".into(),
             default_halation: 0.45,
-            default_grain: 0.85,
+            default_grain: 0.82,
             is_bw: true,
         },
     ]
 }
 
 /// Halo-Free Scene-Adaptive Optical Darkroom Dodge & Burn (on linear ProPhoto RGB BEFORE film).
-///
-/// - Normal-contrast scenes (`DR <= 7.2 stops` & `P98 <= 1.15`): **zero modification**!
-/// - High-dynamic-range scenes (e.g., dim indoor room with sunlit window, backlit portrait,
-///   or ProRAW `-2.5 EV` HDR highlights up to `6.0x`): extracts a smooth edge-preserving
-///   bilateral log2 illumination base field (`~128px` grid, spatial radius ~7% of image,
-///   range sigma = 1.65 stops) and gently compresses extreme illumination pockets ONLY —
-///   preserving 100% of local detail, edges, and film grain with **mathematically zero halos**!
 pub fn apply_optical_hdr_dodge_burn(img: &mut ImageBuf) {
     let w = img.width as usize;
     let h = img.height as usize;
@@ -271,7 +340,6 @@ pub fn apply_optical_hdr_dodge_burn(img: &mut ImageBuf) {
         return;
     }
 
-    // 1. Fast strided luminance percentile survey (<= 16,384 samples, <1ms)
     let step = ((w.max(h) as f32 / 128.0).ceil() as usize).max(1);
     let mut samples = Vec::with_capacity(((w / step) + 1) * ((h / step) + 1));
     let mut y = 0usize;
@@ -307,7 +375,6 @@ pub fn apply_optical_hdr_dodge_burn(img: &mut ImageBuf) {
         return;
     }
 
-    // 2. Build low-res log2 luminance field (max_dim = 128)
     let scale = 128.0 / w.max(h) as f32;
     let gw = ((w as f32 * scale).round() as usize).clamp(16, 128);
     let gh = ((h as f32 * scale).round() as usize).clamp(16, 128);
@@ -344,10 +411,9 @@ pub fn apply_optical_hdr_dodge_burn(img: &mut ImageBuf) {
         }
     }
 
-    // 3. Edge-preserving separable bilateral base-illumination extraction (ZERO window-frame halos!)
     let radius: isize = 8;
     let sigma_s = 4.5f32;
-    let sigma_r = 1.65f32; // stops
+    let sigma_r = 1.65f32;
     let inv_2ss = 1.0 / (2.0 * sigma_s * sigma_s);
     let inv_2sr = 1.0 / (2.0 * sigma_r * sigma_r);
 
@@ -388,13 +454,10 @@ pub fn apply_optical_hdr_dodge_burn(img: &mut ImageBuf) {
         }
     }
 
-    // 4. Compute smooth darkroom dodge (+EV in deep shadows) & burn (-EV in blown windows/skies)
-    // Anchor to scene log-mean (geometric mean) so dim backlit rooms where >50% of pixels are
-    // in shadow STILL lift their shadows organically instead of anchoring P50 into the dark floor!
     let log_mean = samples.iter().map(|v| v.max(1e-4).log2()).sum::<f32>() / n as f32;
     let mid_log = 0.5 * (log_mean + 0.5 * (p10.log2() + p98.log2()));
-    let shadow_strength = 0.36 * activity; // Gentle natural open shadows on high-DR / backlit scenes
-    let highlight_strength = 0.42 * activity; // Silky highlight roll-in for >1.0 HDR windows
+    let shadow_strength = 0.36 * activity;
+    let highlight_strength = 0.42 * activity;
 
     let gain_grid: Vec<f32> = base_field
         .iter()
@@ -415,7 +478,6 @@ pub fn apply_optical_hdr_dodge_burn(img: &mut ImageBuf) {
         })
         .collect();
 
-    // 5. Bilinearly upsample smooth gain map & multiply ProPhoto RGB proportionally (100% hue-safe!)
     let gx_scale = (gw - 1) as f32 / (w - 1).max(1) as f32;
     let gy_scale = (gh - 1) as f32 / (h - 1).max(1) as f32;
 
@@ -452,8 +514,6 @@ pub fn apply_optical_hdr_dodge_burn(img: &mut ImageBuf) {
 
 /// Apply smooth scene-referred pre-film adjustments (white balance bias, highlight protection
 /// shoulder, and portrait skin tone warmth/luminance) BEFORE spectral film exposure.
-/// Works accurately in BOTH Wide-Gamut Linear `ProPhoto RGB` (`is_prophoto = true`) and
-/// Linear `sRGB` (`is_prophoto = false`, live 3D LUT path).
 pub fn apply_pre_film_adjustments(
     img: &mut ImageBuf,
     recipe: &LumiRecipe,
@@ -510,7 +570,6 @@ pub fn apply_pre_film_adjustments(
         }
 
         if need_skin {
-            // Evaluate human skin chromaticity strictly in linear sRGB coordinates for accuracy
             let (sr, sg, sb) = if is_prophoto {
                 (
                     (m_to_srgb[0][0] * r + m_to_srgb[0][1] * g + m_to_srgb[0][2] * b).max(0.0),
@@ -573,62 +632,73 @@ pub fn to_runtime_params(
 ) -> RuntimeParams {
     let mut p = RuntimeParams::default();
 
-    // Full photo pipeline uses Wide-Gamut ProPhoto RGB (D50) directly from DNG/RAW!
-    // Live Camera2 OES viewfinder LUT uses sRGB because the GL preview surface is sRGB.
     p.io.input_color_space = if is_lut_mode {
         "sRGB".into()
     } else {
         "ProPhoto RGB".into()
     };
     p.io.input_cctf_decoding = false;
-    p.io.output_color_space = "sRGB".into();
-    p.io.output_cctf_encoding = true;
-    p.io.scan_film = recipe.scan_negative;
+
+    // Display P3 wide-gamut path: scan developed print/slide into unclipped linear Rec. 2020,
+    // then `icc_p3::convert_linear_rec2020_to_encoded_display_p3` maps smoothly to Display P3!
+    let use_p3 = !is_lut_mode && recipe.display_p3;
+    if use_p3 {
+        p.io.output_color_space = "Rec. 2020".into();
+        p.io.output_cctf_encoding = false;
+        p.io.output_gamut_compress.algorithm = "off".into();
+    } else {
+        p.io.output_color_space = "sRGB".into();
+        p.io.output_cctf_encoding = true;
+    }
+
+    // Positive slide films (Velvia 100 / Provia 100F) are ALWAYS scanned directly as transparencies!
+    p.io.scan_film = recipe.scan_negative || is_positive_film;
 
     p.camera.auto_exposure = !is_lut_mode && recipe.auto_exposure;
     p.camera.auto_exposure_method = "matrix".into();
-    // 42mm fine-format emulsion geometry -> medium-format-inspired silky dye clouds & refined halation!
-    p.camera.film_format_mm = 42.0;
+    // Medium Format 6x4.5 / 6x7 (`55mm`) gives silky fine dye clouds & micro-resolution vs classic `35mm`!
+    p.camera.film_format_mm = if recipe.medium_format { 55.0 } else { 35.0 };
 
     let ev = recipe.exposure_ev.clamp(-2.5, 2.5);
     let hi = recipe.highlights.clamp(-1.0, 1.0);
 
     if !is_positive_film && !recipe.scan_negative {
-        // Generous +0.65 EV negative exposure latitude -> open shadows & lush Portra highlight shoulder
         p.camera.exposure_compensation_ev = if is_lut_mode { 0.35 } else { 0.65 };
         p.enlarger.print_exposure_compensation = true;
         p.enlarger.normalize_print_exposure = true;
         let airy_bias = if is_lut_mode { 0.10 } else { 0.18 };
         p.enlarger.print_exposure = 2.0_f32.powf(-(ev + airy_bias));
 
-        // Real physical photographic paper contrast morph (`PrintCurvesMorph`)!
-        // Previously `density_curve_gamma` was ignored on fitted profiles — now `高光` truly
-        // sculpts the photographic paper's highlight shoulder, shadow toe & developer exhaustion!
         let m = &mut p.print_render.density_curves_morph;
         m.active = true;
         m.gamma_factor = (0.96 + (hi as f64) * 0.14).clamp(0.76, 1.22);
-        m.gamma_factor_fast = 0.94; // Open, velvety shadow toe (never crushed!)
-        m.gamma_factor_slow = (0.92 + (hi as f64) * 0.24).clamp(0.65, 1.26); // Creamy highlight roll-off
+        m.gamma_factor_fast = 0.94;
+        m.gamma_factor_slow = (0.92 + (hi as f64) * 0.24).clamp(0.65, 1.26);
         m.developer_exhaustion = (0.07 - (hi as f64) * 0.14).clamp(0.0, 0.30);
+    } else if is_positive_film {
+        // Authentic reversal slide transparency (Velvia 100 / Provia 100F)
+        p.camera.exposure_compensation_ev = ev + if is_lut_mode { 0.08 } else { 0.15 };
+        p.enlarger.print_exposure_compensation = false;
+        p.enlarger.normalize_print_exposure = true;
+        p.enlarger.print_exposure = 1.0;
+        p.scanner.white_correction = true;
+        p.scanner.black_correction = false;
     } else {
+        // Direct orange-base negative scan preview
         p.camera.exposure_compensation_ev = ev;
         p.enlarger.print_exposure_compensation = false;
         p.enlarger.normalize_print_exposure = true;
         p.enlarger.print_exposure = 1.0;
     }
 
-    // Authentic RA-4 dichroic color head filtration
     p.enlarger.y_filter_shift = (-recipe.wb_temp.clamp(-1.0, 1.0) * 20.0).clamp(-35.0, 35.0);
     p.enlarger.m_filter_shift = (-recipe.wb_tint.clamp(-1.0, 1.0) * 16.0).clamp(-30.0, 30.0);
-
-    // Fallback paper gamma (used only if a custom profile lacks density_curves_model)
     p.print_render.density_curve_gamma = (0.95 + hi * 0.14).clamp(0.78, 1.20);
 
-    // Whisper-light scanner micro-acutance (primary optical clarity already restored pre-film via RL PSF!)
     p.scanner.unsharp_mask = if is_lut_mode {
         [0.0, 0.0]
     } else {
-        [0.45, 0.14]
+        [0.42, 0.14]
     };
 
     if is_lut_mode {
@@ -643,11 +713,10 @@ pub fn to_runtime_params(
         p.film_render.halation.halation_amount = (hal as f64) * 1.05;
         p.film_render.halation.scatter_amount = (hal as f64).min(1.0) * 0.78;
 
-        // Multi-sublayer silver halide emulsion (2 sublayers -> smoother, richer authentic film grain!)
         let gr = recipe.grain_strength.clamp(0.0, 2.0);
         p.film_render.grain.active = gr > 0.02;
         p.film_render.grain.n_sub_layers = 2;
-        p.film_render.grain.agx_particle_area_um2 = 0.045 + (gr as f64) * 0.18;
+        p.film_render.grain.agx_particle_area_um2 = 0.042 + (gr as f64) * 0.18;
         p.film_render.grain.blur = 0.62;
 
         p.film_render.dir_couplers.active = true;

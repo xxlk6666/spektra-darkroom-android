@@ -1,4 +1,5 @@
 pub mod burst_merge;
+pub mod icc_p3;
 pub mod processor;
 pub mod raw_pipeline;
 pub mod recipe;
@@ -526,5 +527,50 @@ mod tests {
         println!("Optical Dodge & Burn on 10-stop HDR scene: dark 0.012 -> {dark_after:.4}, window 4.50 -> {win_after:.3}");
         assert!(dark_after > 0.015 && dark_after < 0.030, "Deep indoor shadow should lift organically");
         assert!(win_after < 3.6 && win_after > 1.2, "Bright HDR window should burn smoothly into film shoulder");
+    }
+
+    #[test]
+    fn verify_all_17_curated_presets_and_p3_jpeg_icc_export() {
+        let dir = spektrafilm_data_dir();
+        let _ = processor::init_engine(&dir).expect("init_engine");
+
+        let presets = curated_presets();
+        assert_eq!(presets.len(), 17, "Should expose all 17 curated real measured film stocks");
+        for p in &presets {
+            let mut r = LumiRecipe::default();
+            r.film_stock = p.film_stock.clone();
+            r.paper_stock = p.paper_stock.clone();
+            let lut = processor::generate_preview_lut(&r, 9)
+                .unwrap_or_else(|e| panic!("Preset {} ({}) failed: {e}", p.display_name, p.film_stock));
+            assert_eq!(lut.len(), 9 * 9 * 9 * 4);
+        }
+
+        // Verify Display P3 JPEG export embeds valid ICC_PROFILE APP2 marker!
+        let tmp_in = std::env::temp_dir().join("lumi_test_p3_in.png");
+        let tmp_out = std::env::temp_dir().join("lumi_test_p3_out.jpg");
+        let mut src = image::RgbImage::new(64, 64);
+        for (x, y, px) in src.enumerate_pixels_mut() {
+            *px = image::Rgb([
+                ((x * 4).min(255)) as u8,
+                ((y * 4).min(255)) as u8,
+                120,
+            ]);
+        }
+        src.save(&tmp_in).expect("save test png");
+        let r = LumiRecipe::default(); // display_p3 = true, medium_format = true
+        let (w, h) = processor::develop_file_export(&tmp_in, None, &r, &tmp_out, "jpeg").expect("p3 jpeg export");
+        assert_eq!((w, h), (64, 64));
+        let jpg_bytes = std::fs::read(&tmp_out).expect("read p3 jpeg");
+        let _ = std::fs::remove_file(&tmp_in);
+        let _ = std::fs::remove_file(&tmp_out);
+        assert!(
+            jpg_bytes.windows(12).any(|w| w == b"ICC_PROFILE\0"),
+            "Display P3 JPEG must contain standard APP2 ICC_PROFILE segment!"
+        );
+        assert!(
+            jpg_bytes.windows(10).any(|w| w == b"Display P3"),
+            "Embedded ICC profile must declare Display P3!"
+        );
+        println!("Verified all 17 film stocks + Display P3 ICC-embedded 4:4:4 JPEG ({} bytes)!", jpg_bytes.len());
     }
 }

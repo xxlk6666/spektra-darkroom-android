@@ -88,7 +88,7 @@ fun DiagnosticsAndSettingsSheet(
                     fontWeight = FontWeight.Medium
                 )
                 Text(
-                    text = "Master Optical v0.5：亚像素金字塔对齐（<0.1px）+ 剔除模糊帧 + 2D-DCT 维纳降噪 + 双档 -2.5EV 高光融合，经方向自适应去马赛克、ProPhoto 广色域与线性光学反卷积进入光谱暗房",
+                    text = "v0.6 SuperRes 旗舰光学：全分辨率光流 (<0.03px) + Wronski 多帧超分联合去马赛克（2x/6x 自动物理超分）+ 双档 -2.5EV 高光融合 + 镜头畸变矫正 + ProPhoto→Display P3 全链路广色域",
                     color = LumiColors.SubText,
                     fontSize = 11.sp,
                     lineHeight = 15.sp
@@ -142,6 +142,18 @@ fun DiagnosticsAndSettingsSheet(
                 }
             }
 
+            SettingSwitchRow(
+                title = "广色域 Display P3 输出（内嵌 ICC）",
+                subtitle = "对标 iPhone Lumi 400：释放 Find X8 ProXDR 屏幕额外 25% 胶片色彩容积（日落/霓虹/人像更通透）",
+                checked = settings.displayP3,
+                onCheckedChange = { onUpdateSettings(settings.copy(displayP3 = it)) }
+            )
+            SettingSwitchRow(
+                title = "中画幅 6×7 细腻画幅（55mm）",
+                subtitle = "开启使用中画幅细微银盐颗粒与高解析力；关闭切回经典 135（35mm）粗犷颗粒质感",
+                checked = settings.mediumFormat,
+                onCheckedChange = { onUpdateSettings(settings.copy(mediumFormat = it)) }
+            )
             SettingSwitchRow(
                 title = "自动同步 OPPO 原生大师模式 DNG",
                 subtitle = "用原生相机大师模式拍完 RAW / RAW MAX 后，切回本 App 自动按当前胶卷显影并存相册",

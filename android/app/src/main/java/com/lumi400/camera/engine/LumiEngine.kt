@@ -2,6 +2,7 @@ package com.lumi400.camera.engine
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.ColorSpace
 import android.util.Log
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.withContext
@@ -212,7 +213,12 @@ object LumiEngine {
         val w = header.int
         val h = header.int
         if (w <= 0 || h <= 0 || packed.size < 8 + w * h * 4) return@withContext null
-        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val cs = if (recipe.displayP3) {
+            ColorSpace.get(ColorSpace.Named.DISPLAY_P3)
+        } else {
+            ColorSpace.get(ColorSpace.Named.SRGB)
+        }
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888, true, cs)
         val pixelBuf = ByteBuffer.wrap(packed, 8, w * h * 4)
         bmp.copyPixelsFromBuffer(pixelBuf)
         bmp

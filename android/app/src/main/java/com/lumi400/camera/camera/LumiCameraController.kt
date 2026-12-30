@@ -549,6 +549,7 @@ class LumiCameraController(
                         set(CaptureRequest.SENSOR_SENSITIVITY, isoVal)
                         set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                         set(CaptureRequest.CONTROL_AWB_MODE, camera2AwbModeFor(currentWbMode))
+                        set(CaptureRequest.CONTROL_AWB_LOCK, true)
                         set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
                         set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
                         set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
@@ -1055,6 +1056,30 @@ class LumiCameraController(
         val aeMode = result.get(CaptureResult.CONTROL_AE_MODE) ?: CaptureResult.CONTROL_AE_MODE_ON
         val baselineScale = if (highlightProtectionEv && aeMode != CaptureResult.CONTROL_AE_MODE_OFF) 1.25f else 1.0f
 
+        // Extract factory Brown-Conrady radial/tangential distortion & intrinsics scaled to RAW buffer size
+        val rawDist = chars.get(CameraCharacteristics.LENS_DISTORTION)
+        val rawIntr = chars.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION)
+        val preRect = chars.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE)
+            ?: chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        val lensDistList = if (rawDist != null && rawDist.size >= 5 && rawDist.all { it.isFinite() }) {
+            rawDist.take(5).toList()
+        } else {
+            emptyList()
+        }
+        val lensIntrList = if (rawIntr != null && rawIntr.size >= 5 && rawIntr.all { it.isFinite() } && preRect != null && preRect.width() > 0 && preRect.height() > 0) {
+            val sx = width.toFloat() / preRect.width().toFloat()
+            val sy = height.toFloat() / preRect.height().toFloat()
+            listOf(
+                rawIntr[0] * sx,
+                rawIntr[1] * sy,
+                (rawIntr[2] - preRect.left) * sx,
+                (rawIntr[3] - preRect.top) * sy,
+                rawIntr[4] * sx
+            )
+        } else {
+            emptyList()
+        }
+
         return RawCaptureMeta(
             width = width,
             height = height,
@@ -1081,7 +1106,10 @@ class LumiCameraController(
             iso = measuredIso,
             exposureNs = measuredExpNs,
             mergedFrames = 1,
-            hdrHeadroom = 1.0f
+            hdrHeadroom = 1.0f,
+            superResScale = 1.0f,
+            lensDistortion = lensDistList,
+            lensIntrinsics = lensIntrList
         )
     }
 

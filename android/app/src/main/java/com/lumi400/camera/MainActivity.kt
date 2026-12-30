@@ -226,7 +226,12 @@ private fun Lumi400App(
         val slot = repository.createPhotoSlot(id)
         return runCatching {
             val (copiedFile, detectedTag) = repository.copyExternalUriToSlot(uri, slot)
-            val importRecipe = recipe.copy(scanNegative = false, autoExposure = true)
+            val importRecipe = recipe.copy(
+                scanNegative = false,
+                autoExposure = true,
+                mediumFormat = settings.mediumFormat,
+                displayP3 = settings.displayP3
+            )
             val dims = LumiEngine.developFileToBundle(
                 inputPath = copiedFile.absolutePath,
                 metaPath = "",
@@ -554,7 +559,11 @@ private fun Lumi400App(
                     } else {
                         "${"%.1f".format(displayZoom)}x"
                     }
-                    val captureRecipe = recipe.copy(cropZoom = digitalCropFactor)
+                    val captureRecipe = recipe.copy(
+                        cropZoom = digitalCropFactor,
+                        mediumFormat = settings.mediumFormat,
+                        displayP3 = settings.displayP3
+                    )
                     val devOrient = getDeviceOrientation()
 
                     cameraController.capturePhoto(
@@ -872,6 +881,10 @@ private fun Lumi400App(
             diagnosticReport = diagnosticReport,
             onUpdateSettings = { newSettings ->
                 settings = newSettings
+                recipe = recipe.copy(
+                    mediumFormat = newSettings.mediumFormat,
+                    displayP3 = newSettings.displayP3
+                )
                 cameraController.updateSettings(
                     highlightProtect = newSettings.highlightProtectionEv,
                     highResRaw = newSettings.preferHighResRaw,

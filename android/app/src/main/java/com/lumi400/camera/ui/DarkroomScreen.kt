@@ -119,7 +119,7 @@ fun DarkroomScreen(
                     )
                     Text(
                         text = when {
-                            photo.sourceType == "PRORAW_BURST" -> "ProRAW 多帧高动态底片 · ${photo.lensLabel}"
+                            photo.sourceType == "PRORAW_BURST" -> "SuperRes 多帧超分高动态底片 · ${photo.lensLabel}"
                             photo.sourceType == "MASTER_DNG" -> "OPPO 大师 DNG · ${photo.lensLabel}"
                             photo.sourceType.contains("DNG") || photo.sourceType.contains("RAW") ->
                                 "无损 DNG 底片 · ${photo.lensLabel}"
@@ -369,8 +369,8 @@ fun DarkroomScreen(
                     fontFamily = FontFamily.Monospace
                 )
                 ExportOptionCard(
-                    title = "保存高清成片到相册（JPEG 98%）",
-                    subtitle = "同步更新观片台配方并写入 DCIM/Lumi400 相册（保留细腻颗粒与光晕）",
+                    title = "保存高清成片到相册（JPEG 98% · Display P3）",
+                    subtitle = "4:4:4 全色度 + 内嵌 Display P3 ICC 配置，同步写入 DCIM/Lumi400 相册",
                     onClick = {
                         showExportSheet = false
                         onSaveAndExport(photo, recipe, "jpeg")

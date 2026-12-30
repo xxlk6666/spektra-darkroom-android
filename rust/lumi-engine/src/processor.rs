@@ -9,11 +9,10 @@ use spektrafilm_gpu::ComputeBackend;
 use spektrafilm_math::image::ImageBuf;
 use spektrafilm_math::precision::{from_f32, to_f32};
 
-use crate::burst_merge::{
-    BurstSession, apply_lens_shading_to_norm_bayer, merge_burst, save_merged_f16_bayer,
-};
+use crate::burst_merge::{BurstSession, merge_burst_superres_rgb, save_merged_f16_rgb};
+use crate::icc_p3::{convert_linear_rec2020_to_encoded_display_p3, display_p3_icc_profile};
 use crate::raw_pipeline::{
-    RawCaptureMeta, develop_camera2_raw, develop_normalized_bayer, downscale_if_needed,
+    RawCaptureMeta, develop_camera2_raw, develop_camera_rgb_to_prophoto, downscale_if_needed,
     load_file_to_linear_prophoto, srgb_to_linear_f32,
 };
 use crate::recipe::{
@@ -28,6 +27,7 @@ struct PipelineKey {
     y_shift_q: i32,
     m_shift_q: i32,
     lut_mode: bool,
+    display_p3: bool,
 }
 
 struct CachedPipeline {
@@ -110,9 +110,9 @@ pub fn burst_abort() {
     }
 }
 
-/// Merge all streamed frames via sub-pixel ProRAW 2D-DCT Wiener temporal merge + multi-bracket
-/// pure linear HDR highlight recovery, archive the merged half-float Bayer negative (`out_lraw_path`),
-/// persist updated burst headroom metadata beside it, and develop through `spektrafilm-rs` in ProPhoto RGB!
+/// Merge all streamed frames via **Wronski (SIGGRAPH 2019) Multi-Frame Super-Resolution Demosaicing
+/// + 2x Super Res Zoom + Multi-Bracket Linear HDR**, archive as **`LUMIF16R`** half-float Camera-RGB,
+/// and develop through `spektrafilm-rs` in ProPhoto RGB -> Display P3!
 #[allow(clippy::too_many_arguments)]
 pub fn burst_finish_and_develop(
     meta: &RawCaptureMeta,
@@ -127,26 +127,23 @@ pub fn burst_finish_and_develop(
         guard.take().ok_or("no active burst session")?
     };
 
-    let mut merged = merge_burst(&session)?;
+    let merged = merge_burst_superres_rgb(&session, Some(meta), meta.digital_zoom)?;
     let n_normal = merged.merged_normal_count;
     let n_bracket = merged.merged_bracket_count;
     let is_hdr = n_bracket > 0 || n_normal >= 3;
 
-    // Archive un-shaded merged linear f16 Bayer (preserves 6.0x+ HDR highlights + 12-frame denoise!)
-    save_merged_f16_bayer(
-        out_lraw_path,
-        &merged.bayer,
-        merged.width as u32,
-        merged.height as u32,
-    )?;
+    // Archive full-color linear HDR Camera-RGB (`LUMIF16R`): permanently preserves Wronski
+    // Multi-Frame Super-Res Foveon RGB + 2x Super Res Zoom + 6.0x HDR + non-destructive Kelvin WB!
+    save_merged_f16_rgb(out_lraw_path, &merged.camera_rgb)?;
 
     let mut eff_meta = meta.clone();
     eff_meta.width = merged.width as u32;
     eff_meta.height = merged.height as u32;
     eff_meta.merged_frames = n_normal as u32;
     eff_meta.hdr_headroom = merged.max_hdr_scale.max(if n_bracket > 0 { 4.0 } else { 1.0 });
+    eff_meta.super_res_scale = merged.super_res_scale;
 
-    // Persist enriched burst metadata alongside `.lraw` so Darkroom re-develop knows exact HDR headroom & frame count!
+    // Persist enriched burst metadata alongside `.lraw` for Darkroom re-develop!
     if let Some(dir) = out_lraw_path.parent() {
         let sidecar = dir.join("capture.meta.json");
         if let Ok(json_str) = serde_json::to_string(&eff_meta) {
@@ -154,12 +151,14 @@ pub fn burst_finish_and_develop(
         }
     }
 
-    // Apply Find X8 LensShadingMap before edge-directed demosaic & ProPhoto color calibration
-    apply_lens_shading_to_norm_bayer(&mut merged.bayer, &eff_meta);
-
     let has_cm = eff_meta.color_matrix1.len() >= 9;
-    let linear_full =
-        develop_normalized_bayer(&merged.bayer, &eff_meta, &recipe.wb_mode, is_hdr, false)?;
+    let linear_full = develop_camera_rgb_to_prophoto(
+        merged.camera_rgb,
+        &eff_meta,
+        &recipe.wb_mode,
+        is_hdr,
+        false,
+    )?;
 
     let (w, h) = develop_linear_and_save_bundle(
         linear_full,
@@ -188,9 +187,9 @@ pub fn init_engine(data_dir: &Path) -> Result<String, String> {
                     "{} ({})",
                     b.name(),
                     if b.is_gpu() {
-                        "GPU 硬件加速 · ProPhoto 广色域"
+                        "GPU 加速 · SuperRes + Display P3"
                     } else {
-                        "CPU 多核引擎 · ProPhoto 广色域"
+                        "CPU 多核 · SuperRes + Display P3"
                     }
                 );
                 (b, info)
@@ -243,10 +242,11 @@ fn build_or_get_pipeline(
             let key = PipelineKey {
                 film_stock: recipe.film_stock.clone(),
                 paper_stock: recipe.paper_stock.clone(),
-                scan_negative: recipe.scan_negative,
+                scan_negative: recipe.scan_negative || is_pos,
                 y_shift_q: (params.enlarger.y_filter_shift * 10.0).round() as i32,
                 m_shift_q: (params.enlarger.m_filter_shift * 10.0).round() as i32,
                 lut_mode: is_lut_mode,
+                display_p3: !is_lut_mode && recipe.display_p3,
             };
             if cached.key == key {
                 return Ok(cached.pipeline.clone().with_params(params));
@@ -261,13 +261,14 @@ fn build_or_get_pipeline(
     let key = PipelineKey {
         film_stock: recipe.film_stock.clone(),
         paper_stock: recipe.paper_stock.clone(),
-        scan_negative: recipe.scan_negative,
+        scan_negative: recipe.scan_negative || is_pos,
         y_shift_q: (params.enlarger.y_filter_shift * 10.0).round() as i32,
         m_shift_q: (params.enlarger.m_filter_shift * 10.0).round() as i32,
         lut_mode: is_lut_mode,
+        display_p3: !is_lut_mode && recipe.display_p3,
     };
 
-    let print_name = if recipe.scan_negative {
+    let print_name = if recipe.scan_negative || is_pos {
         recipe.film_stock.clone()
     } else if !recipe.paper_stock.is_empty() {
         recipe.paper_stock.clone()
@@ -292,9 +293,12 @@ fn build_or_get_pipeline(
     Ok(pipeline)
 }
 
-/// Safe wrapper that runs `pipeline.process` on the active backend (Vulkan GPU or CPU),
-/// automatically falling back to `CpuBackend` if the GPU driver raises any runtime panic.
-fn run_pipeline_safe(ctx: &EngineContext, pipeline: &Pipeline, img: ImageBuf) -> ImageBuf {
+fn run_pipeline_safe(
+    ctx: &EngineContext,
+    pipeline: &Pipeline,
+    img: ImageBuf,
+    convert_rec2020_to_p3: bool,
+) -> ImageBuf {
     let img_backup = if ctx.backend.is_gpu() {
         Some(img.clone())
     } else {
@@ -305,17 +309,21 @@ fn run_pipeline_safe(ctx: &EngineContext, pipeline: &Pipeline, img: ImageBuf) ->
         pipeline.process(img, ctx.backend.as_ref())
     }));
 
-    match res {
+    let mut out = match res {
         Ok(out) => out,
         Err(_) => {
             let cpu = spektrafilm_gpu::cpu_backend::CpuBackend;
             pipeline.process(img_backup.expect("backup present when GPU active"), &cpu)
         }
+    };
+
+    if convert_rec2020_to_p3 {
+        convert_linear_rec2020_to_encoded_display_p3(&mut out);
     }
+    out
 }
 
-/// Generate a high-precision RGBA8 3D LUT (e.g. `25x25x25` = 15,625 nodes)
-/// directly from `spektrafilm-rs` for real-time 60fps OpenGL ES Camera2 viewfinder preview.
+/// Generate a high-precision RGBA8 3D LUT (e.g. `25x25x25`) for 60fps OpenGL ES live viewfinder.
 pub fn generate_preview_lut(recipe: &LumiRecipe, size: u32) -> Result<Vec<u8>, String> {
     let s = size.clamp(9, 33) as usize;
     let guard = engine_slot().lock().map_err(|_| "engine lock poisoned")?;
@@ -340,7 +348,6 @@ pub fn generate_preview_lut(recipe: &LumiRecipe, size: u32) -> Result<Vec<u8>, S
     }
 
     let mut lut_img = ImageBuf::from_data((s * s) as u32, s as u32, data);
-    // Live viewfinder texture is sRGB (not ProPhoto) and Camera2 already locked AWB preset
     apply_pre_film_adjustments(&mut lut_img, recipe, true, false);
 
     let cpu = spektrafilm_gpu::cpu_backend::CpuBackend;
@@ -356,7 +363,6 @@ pub fn generate_preview_lut(recipe: &LumiRecipe, size: u32) -> Result<Vec<u8>, S
     Ok(rgba)
 }
 
-/// Develop a freshly captured single-frame Camera2 `RAW_SENSOR` image in ProPhoto RGB.
 pub fn develop_raw_capture(
     raw_bytes: &[u8],
     meta: &RawCaptureMeta,
@@ -377,7 +383,6 @@ pub fn develop_raw_capture(
     )
 }
 
-/// Develop an already-saved file (`.lraw` / `.dng` / `.jpg` / `.png`) into the full Light Table bundle.
 pub fn develop_file_to_bundle(
     input_path: &Path,
     meta_path: Option<&Path>,
@@ -425,34 +430,34 @@ fn develop_linear_and_save_bundle(
     let guard = engine_slot().lock().map_err(|_| "engine lock poisoned")?;
     let ctx = guard.as_ref().ok_or("engine not initialized")?;
 
-    // 1. Develop full-resolution wide-gamut spectral film print
+    // 1. Develop full-resolution ProPhoto -> Display P3 (or sRGB) spectral print
     let pipeline = build_or_get_pipeline(ctx, recipe, false)?;
-    let developed = run_pipeline_safe(ctx, &pipeline, adjusted_full);
+    let developed = run_pipeline_safe(ctx, &pipeline, adjusted_full, recipe.display_p3);
     let (w, h) = (developed.width, developed.height);
 
-    // Master 98% quality JPEG preserves fine silver halide grain & red halation cleanly!
-    save_jpeg(&developed, out_jpeg_path, 98)?;
+    // Master 98% 4:4:4 JPEG with embedded Display P3 ICC v2.4 profile!
+    save_jpeg(&developed, out_jpeg_path, 98, recipe.display_p3)?;
 
-    // 2. Save crisp Lanczos-2 Light Table positive thumbnail
+    // 2. Save crisp Lanczos-2 Light Table positive thumbnail (with Display P3 ICC)
     let pos_thumb = downscale_if_needed(developed, 720);
-    save_jpeg(&pos_thumb, out_thumb_path, 92)?;
+    save_jpeg(&pos_thumb, out_thumb_path, 92, recipe.display_p3)?;
 
     // 3. Develop authentic orange-base negative thumbnail for Light Table / reveal
     let mut neg_recipe = recipe.clone();
     neg_recipe.scan_negative = true;
     neg_recipe.halation_strength = 0.0;
     neg_recipe.grain_strength = 0.35;
+    neg_recipe.display_p3 = false;
     if let Ok(neg_pipeline) = build_or_get_pipeline(ctx, &neg_recipe, false) {
-        let neg_img = run_pipeline_safe(ctx, &neg_pipeline, adjusted_neg);
-        let _ = save_jpeg(&neg_img, out_neg_thumb_path, 88);
+        let neg_img = run_pipeline_safe(ctx, &neg_pipeline, adjusted_neg, false);
+        let _ = save_jpeg(&neg_img, out_neg_thumb_path, 88, false);
     }
 
     Ok((w, h))
 }
 
-/// Interactive Darkroom preview: decodes + caches the linear ProPhoto DNG/LRAW with full
-/// edge-directed demosaic + Lanczos-2 scaling at `max_dim` (e.g. 1440px), runs optical
-/// dodge/burn + `spektrafilm-rs`, and returns packed `[w(u32le), h(u32le), RGBA8...]`.
+/// Interactive Darkroom preview (1440px) returning `[w(u32le), h(u32le), RGBA8...]`
+/// in Display P3 (when `recipe.display_p3 = true`) or sRGB.
 pub fn develop_file_preview(
     input_path: &Path,
     meta_path: Option<&Path>,
@@ -460,7 +465,7 @@ pub fn develop_file_preview(
     max_dim: u32,
 ) -> Result<Vec<u8>, String> {
     let cache_key = format!(
-        "v5|{}|{}|{}|{}|{:.2}",
+        "v6|{}|{}|{}|{}|{:.2}",
         input_path.display(),
         meta_path.map(|p| p.display().to_string()).unwrap_or_default(),
         max_dim,
@@ -480,7 +485,6 @@ pub fn develop_file_preview(
             if entry.cache_key == cache_key {
                 (entry.image.clone(), entry.used_native_wb_lock)
             } else {
-                // Full edge-directed demosaic even for preview so Darkroom is razor-sharp!
                 let (loaded, native_wb) = load_file_to_linear_prophoto(
                     input_path,
                     meta_path,
@@ -521,7 +525,7 @@ pub fn develop_file_preview(
     apply_pre_film_adjustments(&mut adjusted, recipe, used_native_wb, true);
 
     let pipeline = build_or_get_pipeline(ctx, recipe, false)?;
-    let developed = run_pipeline_safe(ctx, &pipeline, adjusted);
+    let developed = run_pipeline_safe(ctx, &pipeline, adjusted, recipe.display_p3);
 
     let mut out = Vec::with_capacity(8 + developed.pixel_count() * 4);
     out.extend_from_slice(&developed.width.to_le_bytes());
@@ -535,7 +539,7 @@ pub fn develop_file_preview(
     Ok(out)
 }
 
-/// Full-resolution non-destructive export to JPEG (98%) / PNG / 16-bit TIFF.
+/// Full-resolution non-destructive export to JPEG (98% 4:4:4 + Display P3 ICC) / PNG / 16-bit TIFF.
 pub fn develop_file_export(
     input_path: &Path,
     meta_path: Option<&Path>,
@@ -559,18 +563,18 @@ pub fn develop_file_export(
     let ctx = guard.as_ref().ok_or("engine not initialized")?;
 
     let pipeline = build_or_get_pipeline(ctx, recipe, false)?;
-    let developed = run_pipeline_safe(ctx, &pipeline, linear);
+    let developed = run_pipeline_safe(ctx, &pipeline, linear, recipe.display_p3);
     let (w, h) = (developed.width, developed.height);
 
     match format.to_ascii_lowercase().as_str() {
         "tiff" | "tif" | "tiff16" => save_tiff16(&developed, output_path)?,
-        "png" => save_png(&developed, output_path)?,
-        _ => save_jpeg(&developed, output_path, 98)?,
+        "png" => save_png(&developed, output_path, recipe.display_p3)?,
+        _ => save_jpeg(&developed, output_path, 98, recipe.display_p3)?,
     }
     Ok((w, h))
 }
 
-fn save_jpeg(img: &ImageBuf, path: &Path, quality: u8) -> Result<(), String> {
+fn save_jpeg(img: &ImageBuf, path: &Path, quality: u8, embed_p3_icc: bool) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -582,12 +586,16 @@ fn save_jpeg(img: &ImageBuf, path: &Path, quality: u8) -> Result<(), String> {
     let file =
         std::fs::File::create(path).map_err(|e| format!("create jpeg {}: {e}", path.display()))?;
     let mut writer = std::io::BufWriter::new(file);
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, quality)
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, quality);
+    if embed_p3_icc {
+        let _ = encoder.set_icc_profile(display_p3_icc_profile().to_vec());
+    }
+    encoder
         .write_image(&data_u8, img.width, img.height, image::ExtendedColorType::Rgb8)
         .map_err(|e| format!("encode jpeg: {e}"))
 }
 
-fn save_png(img: &ImageBuf, path: &Path) -> Result<(), String> {
+fn save_png(img: &ImageBuf, path: &Path, embed_p3_icc: bool) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -596,10 +604,16 @@ fn save_png(img: &ImageBuf, path: &Path) -> Result<(), String> {
         .par_iter()
         .map(|&v| (to_f32(v).clamp(0.0, 1.0) * 255.0).round() as u8)
         .collect();
-    let buf: image::ImageBuffer<image::Rgb<u8>, Vec<u8>> =
-        image::ImageBuffer::from_raw(img.width, img.height, data_u8)
-            .ok_or("png buffer size mismatch")?;
-    buf.save(path).map_err(|e| format!("save png: {e}"))
+    let file =
+        std::fs::File::create(path).map_err(|e| format!("create png {}: {e}", path.display()))?;
+    let mut writer = std::io::BufWriter::new(file);
+    let mut encoder = image::codecs::png::PngEncoder::new(&mut writer);
+    if embed_p3_icc {
+        let _ = encoder.set_icc_profile(display_p3_icc_profile().to_vec());
+    }
+    encoder
+        .write_image(&data_u8, img.width, img.height, image::ExtendedColorType::Rgb8)
+        .map_err(|e| format!("encode png: {e}"))
 }
 
 fn save_tiff16(img: &ImageBuf, path: &Path) -> Result<(), String> {
