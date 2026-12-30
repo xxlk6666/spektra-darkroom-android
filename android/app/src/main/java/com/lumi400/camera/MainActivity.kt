@@ -533,17 +533,6 @@ private fun Lumi400App(
                     val minZ = lenses.minOfOrNull { it.baseZoomRatio }?.coerceAtMost(1.0f) ?: 1.0f
                     displayZoom = z.coerceIn(minZ, 10.0f)
                 },
-                onCycleBurstMode = {
-                    val next = settings.proRawBurstMode.next()
-                    settings = settings.copy(proRawBurstMode = next)
-                    cameraController.updateSettings(
-                        highlightProtect = settings.highlightProtectionEv,
-                        highResRaw = settings.preferHighResRaw,
-                        keepDng = settings.keepRawDng,
-                        burstMode = next
-                    )
-                    Toast.makeText(context, "连拍模式: ${next.desc}", Toast.LENGTH_SHORT).show()
-                },
                 onRecipeChange = { recipe = it },
                 onSelectPreset = { preset ->
                     recipe = recipe.copy(

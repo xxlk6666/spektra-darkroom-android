@@ -72,7 +72,6 @@ fun CameraScreen(
     previewBufferSize: Pair<Int, Int>,
     onSurfaceTextureReady: (SurfaceTexture) -> Unit,
     onZoomChange: (Float) -> Unit,
-    onCycleBurstMode: () -> Unit,
     onRecipeChange: (LumiRecipe) -> Unit,
     onSelectPreset: (FilmPreset) -> Unit,
     onFocusAt: (Float, Float) -> Unit,
@@ -154,11 +153,11 @@ fun CameraScreen(
             .navigationBarsPadding(),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // Top Mechanical Camera HUD
+        // Top Mechanical Camera HUD (spacious two-group layout — zero crowding or clipping)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -184,61 +183,14 @@ fun CameraScreen(
                     color = LumiColors.PaperIvory,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
-                    fontFamily = FontFamily.Monospace
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    softWrap = false
                 )
                 Text(
                     text = activePreset?.isoLabel ?: "400",
                     color = LumiColors.WarmAmber,
                     fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace
-                )
-            }
-
-            // Live Camera2 Telemetry + Clickable ProRAW Burst Mode Badge
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
-            ) {
-                val isProRawOn = telemetry.isRawActive && settings.proRawBurstMode != ProRawBurstMode.SINGLE
-                val modeBadgeText = when {
-                    !telemetry.isRawActive -> "STD"
-                    settings.proRawBurstMode == ProRawBurstMode.SINGLE -> "RAW 1帧"
-                    settings.proRawBurstMode == ProRawBurstMode.MAX_12 -> "ProRAW 12"
-                    else -> "ProRAW ${telemetry.estimatedBurstFrames}"
-                }
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(5.dp))
-                        .background(
-                            if (isProRawOn) LumiColors.WarmAmber.copy(alpha = 0.22f)
-                            else if (telemetry.isRawActive) LumiColors.Anodized
-                            else LumiColors.Charcoal
-                        )
-                        .border(
-                            1.dp,
-                            if (isProRawOn) LumiColors.WarmAmber.copy(alpha = 0.65f) else LumiColors.Hairline,
-                            RoundedCornerShape(5.dp)
-                        )
-                        .clickable(enabled = telemetry.isRawActive) {
-                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                            onCycleBurstMode()
-                        }
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                ) {
-                    Text(
-                        text = modeBadgeText,
-                        color = if (isProRawOn) LumiColors.WarmAmber else LumiColors.MutedSand,
-                        fontSize = 9.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                }
-                Text(
-                    text = "${telemetry.shutterLabel} · ${telemetry.isoLabel}",
-                    color = LumiColors.MutedSand,
-                    fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
                     maxLines = 1,
                     softWrap = false
@@ -248,23 +200,23 @@ fun CameraScreen(
             // Master Mode Companion + Negative Preview Toggle & Settings
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(RoundedCornerShape(7.dp))
                         .background(LumiColors.WarmAmber.copy(alpha = 0.14f))
-                        .border(1.dp, LumiColors.WarmAmber.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                        .border(1.dp, LumiColors.WarmAmber.copy(alpha = 0.55f), RoundedCornerShape(7.dp))
                         .clickable {
                             view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                             onLaunchNativeMasterCamera()
                         }
-                        .padding(horizontal = 7.dp, vertical = 5.dp)
+                        .padding(horizontal = 9.dp, vertical = 6.dp)
                 ) {
                     Text(
                         text = "大师拍",
                         color = LumiColors.WarmAmber,
-                        fontSize = 10.sp,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
                         softWrap = false
@@ -273,7 +225,7 @@ fun CameraScreen(
 
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(RoundedCornerShape(7.dp))
                         .background(
                             if (recipe.scanNegative) LumiColors.FilmBaseOrange.copy(alpha = 0.25f)
                             else LumiColors.Charcoal
@@ -281,18 +233,18 @@ fun CameraScreen(
                         .border(
                             1.dp,
                             if (recipe.scanNegative) LumiColors.FilmBaseOrange else LumiColors.Hairline,
-                            RoundedCornerShape(6.dp)
+                            RoundedCornerShape(7.dp)
                         )
                         .clickable {
                             view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                             onRecipeChange(recipe.copy(scanNegative = !recipe.scanNegative))
                         }
-                        .padding(horizontal = 7.dp, vertical = 5.dp)
+                        .padding(horizontal = 9.dp, vertical = 6.dp)
                 ) {
                     Text(
                         text = if (recipe.scanNegative) "负片" else "正片",
                         color = if (recipe.scanNegative) LumiColors.FilmBaseOrange else LumiColors.MutedSand,
-                        fontSize = 10.sp,
+                        fontSize = 11.sp,
                         maxLines = 1,
                         softWrap = false
                     )
@@ -300,13 +252,13 @@ fun CameraScreen(
 
                 IconButton(
                     onClick = onOpenSettings,
-                    modifier = Modifier.size(30.dp)
+                    modifier = Modifier.size(32.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.Tune,
                         contentDescription = "设置与诊断",
                         tint = LumiColors.MutedSand,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(19.dp)
                     )
                 }
             }
@@ -463,23 +415,28 @@ fun CameraScreen(
                 }
             }
 
-            // Floating Live Zoom Badge while pinching or zoomed digitally
-            if (showZoomHud && digitalCropFactor > 1.03f) {
-                Text(
-                    text = "${"%.1f".format(displayZoom)}x · 中心裁切",
-                    color = LumiColors.WarmAmber,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(start = 10.dp, top = 10.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(LumiColors.Obsidian.copy(alpha = 0.72f))
-                        .border(1.dp, LumiColors.WarmAmber.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
-                        .padding(horizontal = 8.dp, vertical = 3.dp)
-                )
+            // Subtle Rangefinder Telemetry HUD at Top-Left of Viewfinder
+            val hudText = if (showZoomHud && digitalCropFactor > 1.03f) {
+                "${"%.1f".format(displayZoom)}x · ${telemetry.shutterLabel} · ${telemetry.isoLabel}"
+            } else {
+                val rawPrefix = if (telemetry.isRawActive) "RAW · " else "STD · "
+                "$rawPrefix${telemetry.shutterLabel} · ${telemetry.isoLabel}"
             }
+            Text(
+                text = hudText,
+                color = if (showZoomHud && digitalCropFactor > 1.03f) LumiColors.WarmAmber else LumiColors.PaperIvory.copy(alpha = 0.82f),
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(start = 10.dp, top = 10.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(LumiColors.Obsidian.copy(alpha = 0.52f))
+                    .padding(horizontal = 8.dp, vertical = 3.dp)
+            )
 
             // Bottom-left Quick White Balance Lock Pill (AWB / 5500K / 6500K / 3200K)
             val wbColor = when (wbPreset) {

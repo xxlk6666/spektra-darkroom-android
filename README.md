@@ -10,7 +10,7 @@
 
 ## 下载安装（Releases）
 
-前往本仓库 **[Releases](https://github.com/xxlk6666/spektra-darkroom-android/releases)** 下载最新版 `Lumi400-FindX8-v4-arm64.apk` 直接安装（要求 Android 10+ / `arm64-v8a`）。
+前往本仓库 **[Releases](https://github.com/xxlk6666/spektra-darkroom-android/releases)** 下载最新版 `Lumi400-FindX8-v4.1-arm64.apk` 直接安装（要求 Android 10+ / `arm64-v8a`）。
 
 ---
 
