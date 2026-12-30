@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer machined lens ring -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#E8A24A"
+        android:strokeWidth="3.2"
+        android:pathData="M54,23 A31,31 0 1,1 53.99,23 Z" />
+    <!-- Inner darkroom glass ring -->
+    <path
+        android:fillColor="#1C1814"
+        android:strokeColor="#6E5332"
+        android:strokeWidth="1.5"
+        android:pathData="M54,31 A23,23 0 1,1 53.99,31 Z" />
+    <!-- Warm amber optical core -->
+    <path
+        android:fillColor="#E8A24A"
+        android:pathData="M54,43 A11,11 0 1,1 53.99,43 Z" />
+    <!-- Specular lens reflection -->
+    <path
+        android:fillColor="#FFF5E1"
+        android:pathData="M48,47 A3.2,3.2 0 1,1 47.99,47 Z" />
+    <!-- Top-right Leica-style amber indicator dot -->
+    <path
+        android:fillColor="#D94B38"
+        android:pathData="M78,28 A3.2,3.2 0 1,1 77.99,28 Z" />
+</vector>

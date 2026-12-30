@@ -1,0 +1,592 @@
+package com.lumi400.camera.ui
+
+import android.graphics.BitmapFactory
+import android.graphics.SurfaceTexture
+import android.view.HapticFeedbackConstants
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CameraRoll
+import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.lumi400.camera.camera.FilmViewfinderGLView
+import com.lumi400.camera.engine.*
+import com.lumi400.camera.ui.components.FilmRollBottomSheet
+import com.lumi400.camera.ui.components.MechanicalSingleDial
+import com.lumi400.camera.ui.components.withValue
+import com.lumi400.camera.ui.theme.LumiColors
+import kotlinx.coroutines.delay
+import java.io.File
+
+@Composable
+fun CameraScreen(
+    presets: List<FilmPreset>,
+    recipe: LumiRecipe,
+    lenses: List<CameraLensInfo>,
+    selectedLens: CameraLensInfo?,
+    telemetry: CameraTelemetry,
+    settings: AppSettings,
+    latestPhoto: LightTablePhoto?,
+    isCapturing: Boolean,
+    isDevelopingCount: Int,
+    shutterFlashTick: Int,
+    lutBytes: ByteArray?,
+    lutSize: Int,
+    previewBufferSize: Pair<Int, Int>,
+    onSurfaceTextureReady: (SurfaceTexture) -> Unit,
+    onSelectLens: (CameraLensInfo) -> Unit,
+    onRecipeChange: (LumiRecipe) -> Unit,
+    onSelectPreset: (FilmPreset) -> Unit,
+    onFocusAt: (Float, Float) -> Unit,
+    onCapture: () -> Unit,
+    onLaunchNativeMasterCamera: () -> Unit,
+    onOpenLightTable: () -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    val view = LocalView.current
+    var selectedDialMode by remember { mutableStateOf(DialMode.EXPOSURE) }
+    var showFilmSheet by remember { mutableStateOf(false) }
+    var focusReticle by remember { mutableStateOf<Offset?>(null) }
+    var showShutterFlash by remember { mutableStateOf(false) }
+    var showNegativeReveal by remember { mutableStateOf(false) }
+
+    val cameraDialModes = remember {
+        listOf(
+            DialMode.EXPOSURE,
+            DialMode.WHITE_BALANCE,
+            DialMode.TINT,
+            DialMode.HIGHLIGHTS,
+            DialMode.SKIN_TONE
+        )
+    }
+
+    val activePreset = remember(presets, recipe.filmStock, recipe.paperStock) {
+        presets.firstOrNull {
+            it.filmStock == recipe.filmStock && it.paperStock == recipe.paperStock
+        } ?: presets.firstOrNull()
+    }
+
+    // Trigger iconic orange film-base flash & negative-to-print thumbnail reveal on shutter press
+    LaunchedEffect(shutterFlashTick) {
+        if (shutterFlashTick > 0) {
+            showShutterFlash = true
+            showNegativeReveal = true
+            delay(130)
+            showShutterFlash = false
+            delay(1100)
+            showNegativeReveal = false
+        }
+    }
+
+    LaunchedEffect(focusReticle) {
+        if (focusReticle != null) {
+            delay(1500)
+            focusReticle = null
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(LumiColors.Obsidian)
+            .statusBarsPadding()
+            .navigationBarsPadding(),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        // Top Mechanical Camera HUD
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            // Active Film Canister Badge
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(LumiColors.Charcoal)
+                    .border(1.dp, LumiColors.Hairline, RoundedCornerShape(8.dp))
+                    .clickable { showFilmSheet = true }
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(LumiColors.WarmAmber)
+                )
+                Text(
+                    text = activePreset?.displayName ?: "Lumi 400",
+                    color = LumiColors.PaperIvory,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace
+                )
+                Text(
+                    text = activePreset?.isoLabel ?: "400",
+                    color = LumiColors.WarmAmber,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+
+            // Live Camera2 Telemetry Readout
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(
+                            if (telemetry.isRawActive) LumiColors.WarmAmber.copy(alpha = 0.16f)
+                            else LumiColors.Anodized
+                        )
+                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = if (telemetry.isRawActive) "RAW" else "STD",
+                        color = if (telemetry.isRawActive) LumiColors.WarmAmber else LumiColors.MutedSand,
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Text(
+                    text = "${telemetry.shutterLabel} · ${telemetry.isoLabel}",
+                    color = LumiColors.MutedSand,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+
+            // Master Mode Companion + Negative Preview Toggle & Settings
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(LumiColors.WarmAmber.copy(alpha = 0.14f))
+                        .border(1.dp, LumiColors.WarmAmber.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                        .clickable {
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            onLaunchNativeMasterCamera()
+                        }
+                        .padding(horizontal = 7.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        text = "大师拍",
+                        color = LumiColors.WarmAmber,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(
+                            if (recipe.scanNegative) LumiColors.FilmBaseOrange.copy(alpha = 0.25f)
+                            else LumiColors.Charcoal
+                        )
+                        .border(
+                            1.dp,
+                            if (recipe.scanNegative) LumiColors.FilmBaseOrange else LumiColors.Hairline,
+                            RoundedCornerShape(6.dp)
+                        )
+                        .clickable {
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            onRecipeChange(recipe.copy(scanNegative = !recipe.scanNegative))
+                        }
+                        .padding(horizontal = 7.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        text = if (recipe.scanNegative) "负片" else "正片",
+                        color = if (recipe.scanNegative) LumiColors.FilmBaseOrange else LumiColors.MutedSand,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+
+                IconButton(
+                    onClick = onOpenSettings,
+                    modifier = Modifier.size(30.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Tune,
+                        contentDescription = "设置与诊断",
+                        tint = LumiColors.MutedSand,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+        }
+
+        // Precision 4:3 Optical Viewfinder with Real-Time spektrafilm-rs 3D LUT
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp)
+                .aspectRatio(3f / 4f)
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color.Black)
+                .border(1.dp, LumiColors.Hairline, RoundedCornerShape(14.dp))
+                .pointerInput(Unit) {
+                    detectTapGestures { offset ->
+                        focusReticle = offset
+                        val nx = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                        val ny = (offset.y / size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        onFocusAt(nx, ny)
+                    }
+                }
+        ) {
+            AndroidView(
+                factory = { ctx ->
+                    FilmViewfinderGLView(ctx, onSurfaceTextureReady).apply {
+                        setGrainAmount(recipe.grainStrength)
+                    }
+                },
+                update = { glView ->
+                    glView.setPreviewBufferAspect(previewBufferSize.first, previewBufferSize.second)
+                    glView.setGrainAmount(recipe.grainStrength)
+                    if (lutBytes != null) {
+                        glView.updateLut3d(lutBytes, lutSize)
+                    }
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+
+            // Subtle Rule-of-Thirds Grid
+            if (settings.showGrid) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val lineColor = Color.White.copy(alpha = 0.14f)
+                    val sw = 0.7.dp.toPx()
+                    drawLine(lineColor, Offset(size.width / 3f, 0f), Offset(size.width / 3f, size.height), sw)
+                    drawLine(lineColor, Offset(size.width * 2f / 3f, 0f), Offset(size.width * 2f / 3f, size.height), sw)
+                    drawLine(lineColor, Offset(0f, size.height / 3f), Offset(size.width, size.height / 3f), sw)
+                    drawLine(lineColor, Offset(0f, size.height * 2f / 3f), Offset(size.width, size.height * 2f / 3f), sw)
+                }
+            }
+
+            // Tap-to-focus Amber Optical Reticle
+            focusReticle?.let { pt ->
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val r = 28.dp.toPx()
+                    val c = LumiColors.WarmAmber
+                    val sw = 1.6.dp.toPx()
+                    val corner = 10.dp.toPx()
+                    // Four machined corner brackets
+                    drawLine(c, Offset(pt.x - r, pt.y - r), Offset(pt.x - r + corner, pt.y - r), sw)
+                    drawLine(c, Offset(pt.x - r, pt.y - r), Offset(pt.x - r, pt.y - r + corner), sw)
+                    drawLine(c, Offset(pt.x + r, pt.y - r), Offset(pt.x + r - corner, pt.y - r), sw)
+                    drawLine(c, Offset(pt.x + r, pt.y - r), Offset(pt.x + r, pt.y - r + corner), sw)
+                    drawLine(c, Offset(pt.x - r, pt.y + r), Offset(pt.x - r + corner, pt.y + r), sw)
+                    drawLine(c, Offset(pt.x - r, pt.y + r), Offset(pt.x - r, pt.y + r - corner), sw)
+                    drawLine(c, Offset(pt.x + r, pt.y + r), Offset(pt.x + r - corner, pt.y + r), sw)
+                    drawLine(c, Offset(pt.x + r, pt.y + r), Offset(pt.x + r, pt.y + r - corner), sw)
+                }
+            }
+
+            // Authentic Warm Film-Base Shutter Curtain Flash
+            androidx.compose.animation.AnimatedVisibility(
+                visible = showShutterFlash,
+                enter = fadeIn(tween(40)),
+                exit = fadeOut(tween(180)),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(LumiColors.FilmBaseOrange.copy(alpha = 0.55f))
+                )
+            }
+
+            // Developing Status Pill
+            if (isDevelopingCount > 0) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 10.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(LumiColors.Obsidian.copy(alpha = 0.78f))
+                        .border(1.dp, LumiColors.WarmAmber.copy(alpha = 0.45f), RoundedCornerShape(20.dp))
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(11.dp),
+                        color = LumiColors.WarmAmber,
+                        strokeWidth = 1.6.dp
+                    )
+                    Text(
+                        text = "暗房显影中 ($isDevelopingCount)",
+                        color = LumiColors.PaperIvory,
+                        fontSize = 11.sp
+                    )
+                }
+            }
+
+            // Focal Length Switcher (dynamically probed from OPPO Find X8)
+            if (lenses.size > 1) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 10.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(LumiColors.Obsidian.copy(alpha = 0.72f))
+                        .border(1.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(20.dp))
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    lenses.forEach { lens ->
+                        val active = lens.id == selectedLens?.id
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(
+                                    if (active) LumiColors.WarmAmber else Color.Transparent
+                                )
+                                .clickable {
+                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    onSelectLens(lens)
+                                }
+                                .padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Text(
+                                text = lens.label,
+                                color = if (active) LumiColors.Obsidian else LumiColors.PaperIvory,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
+                            )
+                            if (lens.supportsRaw) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(4.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (active) LumiColors.Obsidian else LumiColors.WarmAmber
+                                        )
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        // Lumi 400 Tactile Single Mechanical Dial
+        MechanicalSingleDial(
+            recipe = recipe,
+            modes = cameraDialModes,
+            selectedMode = selectedDialMode,
+            onSelectMode = { selectedDialMode = it },
+            onValueChange = { mode, v ->
+                onRecipeChange(recipe.withValue(mode, v))
+            }
+        )
+
+        Spacer(Modifier.weight(1f))
+
+        // Bottom Mechanical Shutter Deck
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 28.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            // Left: Light Table Entry Thumbnail (with negative-to-print reveal!)
+            LightTableThumbnailButton(
+                photo = latestPhoto,
+                showNegativeReveal = showNegativeReveal,
+                isDeveloping = isDevelopingCount > 0,
+                onClick = onOpenLightTable
+            )
+
+            // Center: Tactile Mechanical Shutter Release
+            val shutterScale by animateFloatAsState(
+                targetValue = if (isCapturing) 0.90f else 1f,
+                animationSpec = tween(110),
+                label = "shutterScale"
+            )
+            Box(
+                modifier = Modifier
+                    .size(74.dp)
+                    .scale(shutterScale)
+                    .clip(CircleShape)
+                    .background(LumiColors.Anodized)
+                    .border(2.5.dp, LumiColors.PaperIvory.copy(alpha = 0.85f), CircleShape)
+                    .clickable(enabled = !isCapturing) {
+                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        onCapture()
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(56.dp)
+                        .clip(CircleShape)
+                        .background(if (isCapturing) LumiColors.WarmAmber else LumiColors.PaperIvory)
+                        .border(2.dp, LumiColors.Obsidian, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(LumiColors.WarmAmber.copy(alpha = if (isCapturing) 0.3f else 0.9f))
+                    )
+                }
+            }
+
+            // Right: Film Roll Drawer Button
+            Column(
+                modifier = Modifier
+                    .size(54.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(LumiColors.Charcoal)
+                    .border(1.dp, LumiColors.Hairline, RoundedCornerShape(12.dp))
+                    .clickable {
+                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        showFilmSheet = true
+                    },
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.CameraRoll,
+                    contentDescription = "更换胶卷",
+                    tint = LumiColors.WarmAmber,
+                    modifier = Modifier.size(22.dp)
+                )
+                Text(
+                    text = "胶卷",
+                    color = LumiColors.MutedSand,
+                    fontSize = 10.sp
+                )
+            }
+        }
+    }
+
+    if (showFilmSheet) {
+        FilmRollBottomSheet(
+            presets = presets,
+            currentFilmStock = recipe.filmStock,
+            currentPaperStock = recipe.paperStock,
+            onSelect = onSelectPreset,
+            onDismiss = { showFilmSheet = false }
+        )
+    }
+}
+
+@Composable
+private fun LightTableThumbnailButton(
+    photo: LightTablePhoto?,
+    showNegativeReveal: Boolean,
+    isDeveloping: Boolean,
+    onClick: () -> Unit
+) {
+    val thumbPath = remember(photo, showNegativeReveal) {
+        if (photo == null) null
+        else if (showNegativeReveal && File(photo.negThumbPath).exists()) photo.negThumbPath
+        else if (File(photo.thumbPath).exists()) photo.thumbPath
+        else if (File(photo.developedPath).exists()) photo.developedPath
+        else null
+    }
+    val bmp = remember(thumbPath) {
+        thumbPath?.let { runCatching { BitmapFactory.decodeFile(it) }.getOrNull() }
+    }
+
+    Box(
+        modifier = Modifier
+            .size(54.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(LumiColors.Charcoal)
+            .border(
+                width = if (showNegativeReveal) 1.5.dp else 1.dp,
+                color = if (showNegativeReveal) LumiColors.FilmBaseOrange else LumiColors.Hairline,
+                shape = RoundedCornerShape(10.dp)
+            )
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        if (bmp != null) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = "观片台",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Icon(
+                    imageVector = Icons.Outlined.PhotoLibrary,
+                    contentDescription = "观片台",
+                    tint = LumiColors.MutedSand,
+                    modifier = Modifier.size(20.dp)
+                )
+                Text("观片台", color = LumiColors.SubText, fontSize = 9.sp)
+            }
+        }
+
+        if (isDeveloping) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(LumiColors.Obsidian.copy(alpha = 0.45f)),
+                contentAlignment = Alignment.Center
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(20.dp),
+                    color = LumiColors.WarmAmber,
+                    strokeWidth = 2.dp
+                )
+            }
+        }
+    }
+}
